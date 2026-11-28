@@ -91,6 +91,10 @@ enum GeometryExport {
     private struct EdgeUse {
         var count = 0
         var directionSum = 0
+        mutating func record(forward: Bool) {
+            count += 1
+            directionSum += forward ? 1 : -1
+        }
     }
 
     private struct FaceKey: Hashable {
@@ -99,10 +103,12 @@ enum GeometryExport {
         let c: Int
 
         init(_ a: Int, _ b: Int, _ c: Int) {
-            let indices = [a,b,c].sorted()
-            self.a = indices[0]
-            self.b = indices[1]
-            self.c = indices[2]
+            // Three comparisons, no temporary array or generic sort per face.
+            let lo = min(a,b)
+            let hi = max(a,b)
+            self.a = min(lo,c)
+            self.b = max(lo,min(hi,c))
+            self.c = max(hi,c)
         }
     }
 
@@ -137,8 +143,7 @@ enum GeometryExport {
         var edges: [EdgeKey: EdgeUse] = [:]
         func recordEdge(_ a: Int, _ b: Int) {
             let key = EdgeKey(a,b)
-            edges[key, default: EdgeUse()].count += 1
-            edges[key, default: EdgeUse()].directionSum += a < b ? 1 : -1
+            edges[key, default: EdgeUse()].record(forward: a < b)
         }
         var exported = 0
         for (a,b,c) in triangles {

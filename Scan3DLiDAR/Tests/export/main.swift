@@ -61,6 +61,16 @@ check(crowded.edgeAudit == .init(boundary:6,nonManifold:1,windingConflict:0),"th
 let seam = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,zero,vx,vz],triangles:[(0,1,2),(4,3,5)])
 check(seam.edgeAudit == .init(boundary:6,nonManifold:0,windingConflict:0),"coincident distinct indices are not silently welded")
 check(String(decoding:crowded.data,as:UTF8.self).contains("# boundary_edges 6, non_manifold_edges 1, winding_conflicts 0"),"diagnostic retained in exported OBJ")
+// All six input permutations must retain exactly the first face and winding.
+let permutations = [(0,1,2),(0,2,1),(1,0,2),(1,2,0),(2,0,1),(2,1,0)]
+for first in permutations {
+    let faces = [first] + permutations
+    let result = GeometryExport.validatedOBJ(vertices:[zero,vx,vy],triangles:faces)
+    check(result.triangleCount == 1 && result.discardedTriangleCount == 6,"all permutations collapse to one face")
+    let expectedFace = "f \(first.0+1) \(first.1+1) \(first.2+1)"
+    check(String(decoding:result.data,as:UTF8.self).split(separator:"\n").filter { $0.hasPrefix("f ") }.map(String.init) == [expectedFace],"first winding preserved for every ordering")
+    check(result.edgeAudit == .init(boundary:3,nonManifold:0,windingConflict:0),"duplicate permutations never enter edge audit")
+}
 cloud.clear()
 check(cloud.count == 0,"nulstil")
 print("PASS \(count)/\(count) point-cloud / PLY / OBJ")
