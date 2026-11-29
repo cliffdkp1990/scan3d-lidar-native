@@ -66,13 +66,55 @@ func record(url: URL, orientation: ScanVideoOrientation, lowDisk: Bool = false,
         return lowDisk && diskChecks >= 2 ? 0 : 1_000_000_000
     }, completion: result.receive)
     let buffer = try redBuffer(width: sourceWidth, height: sourceHeight)
-    for index in 0..<30 {
-        _ = recorder.append(buffer, timestamp: 10 + Double(index) / 15)
-        Thread.sleep(forTimeInterval: 0.035)
+    // The real-time producer deliberately drops frames while the encoder is
+    // busy. Fixed 35 ms wall-clock sleeps make this test depend on VM speed.
+    // Drive synthetic source time only after actual writer acknowledgement;
+    // retry readiness at the SAME timestamp, without changing recorder policy.
+    // A genuinely stalled or broken encoder still fails within a bounded time.
+    let deadline = DispatchTime.now() + .seconds(45)
+    frameLoop: for index in 0..<30 {
+        let timestamp = 10 + Double(index) / 15
+        let frameDeadline = min(deadline, DispatchTime.now() + .seconds(10))
+        var written = false
+        while !written {
+            guard DispatchTime.now() < frameDeadline else {
+                recorder.finish(reason: "testTimeout")
+                print("Encoder readiness timeout: orientation=\(orientation), frame=\(index)")
+                throw ScanVideoError.encoder
+            }
+            let done = DispatchSemaphore(value: 0)
+            var accepted = false
+            let queued = recorder.append(buffer, timestamp: timestamp, onProcessed: { value in
+                accepted = value
+                done.signal()
+            })
+            if queued {
+                guard done.wait(timeout: frameDeadline) == .success else {
+                    recorder.finish(reason: "testTimeout")
+                    print("Encoder acknowledgement timeout: orientation=\(orientation), frame=\(index)")
+                    throw ScanVideoError.encoder
+                }
+                written = accepted
+                // The second storage check is at source time 11 seconds.
+                // The final result below must still prove lowStorage and a
+                // readable movie; this is the only expected early stop.
+                if !written && lowDisk && diskChecks >= 2 { break frameLoop }
+            } else {
+                // A stopped recorder must not be retried as if it were ready.
+                print("Recorder stopped unexpectedly: orientation=\(orientation), frame=\(index)")
+                _ = try result.awaitResult()
+                throw ScanVideoError.encoder
+            }
+            if !written { Thread.sleep(forTimeInterval: 0.020) }
+        }
     }
     recorder.finish(reason: stopReason)
     recorder.finish(reason: "mustNotReplaceFirstStop")
-    return try result.awaitResult()
+    let details = try result.awaitResult()
+    if !lowDisk {
+        check(details.frames == 30, "all 30 paced frames encoded: \(orientation)")
+    }
+    return details
 }
 
 for orientation in ScanVideoOrientation.allCases {
@@ -80,7 +122,7 @@ for orientation in ScanVideoOrientation.allCases {
     let details = try record(url: url, orientation: orientation)
     check(details.frames! >= 5, "real encoder accepted frames: \(orientation)")
     check(details.stopReason == "user", "stop is idempotent")
-    let info = try await VideoFileInspector.inspect(url)
+    let info = try await VideoFileInspector.inspect(url, expected: details)
     check(info.duration > 0.3 && info.duration < 2.3, "movie duration is readable")
     check(info.width == 320 && info.height == 240, "native aspect ratio")
     let asset = AVURLAsset(url: url)
@@ -134,17 +176,41 @@ for orientation in ScanVideoOrientation.allCases {
 let scaledURL = root.appendingPathComponent("scaled.mov")
 let scaled = try record(url: scaledURL, orientation: .landscapeRight, sourceWidth: 1920, sourceHeight: 1080)
 check(scaled.width == 1280 && scaled.height == 720, "bounded resolution without upscaling")
-let scaledInfo = try await VideoFileInspector.inspect(scaledURL)
+let scaledInfo = try await VideoFileInspector.inspect(scaledURL, expected: scaled)
 check(scaledInfo.width == 1280 && scaledInfo.height == 720, "bounded output decodes")
+// Exercise publication validation against an actual encoded video, not a stub.
+func expectedDetails(width: Int = scaled.width, height: Int = scaled.height,
+                     duration: Double = scaled.duration, frames: Int? = scaled.frames) -> VideoDetails {
+    VideoDetails(width: width, height: height, duration: duration, frames: frames,
+        firstARTimestamp: scaled.firstARTimestamp, orientation: scaled.orientation, stopReason: scaled.stopReason)
+}
+for mismatch in [expectedDetails(width: scaled.width + 2),
+                 expectedDetails(height: scaled.height + 2),
+                 expectedDetails(duration: scaled.duration + 1),
+                 expectedDetails(duration: .nan),
+                 expectedDetails(frames: 0),
+                 expectedDetails(frames: nil)] {
+    do {
+        _ = try await VideoFileInspector.inspect(scaledURL, expected: mismatch)
+        fatalError("FAIL: mismatched recording metadata accepted")
+    } catch ScanVideoError.inconsistentMovie {
+        assertions += 1
+    } catch {
+        fatalError("FAIL: unexpected validation error: \(error)")
+    }
+}
+// Recovery/playback without encoder metadata remains supported for existing clips.
+let recoveredScaled = try await VideoFileInspector.inspect(scaledURL)
+check(recoveredScaled.width == scaled.width, "legacy recovery retains basic playback inspection")
 let lowURL = root.appendingPathComponent("low-space.mov")
 let low = try record(url: lowURL, orientation: .portrait, lowDisk: true)
 check(low.stopReason == "lowStorage" && low.frames! > 0, "low disk finalizes previous frames")
-_ = try await VideoFileInspector.inspect(lowURL)
+_ = try await VideoFileInspector.inspect(lowURL, expected: low)
 assertions += 1
 let interruptedURL = root.appendingPathComponent("interrupted.mov")
 let interruptedCapture = try record(url: interruptedURL, orientation: .portrait, stopReason: "sessionInterrupted")
 check(interruptedCapture.stopReason == "sessionInterrupted", "interruption termination recorded")
-_ = try await VideoFileInspector.inspect(interruptedURL)
+_ = try await VideoFileInspector.inspect(interruptedURL, expected: interruptedCapture)
 assertions += 1
 
 let emptyResult = RecordingResult()
@@ -161,7 +227,7 @@ let project = try store.create()
 let (pending, movieURL) = try store.beginVideo(projectID: project.id)
 try check(ProjectStore(root: store.root).load(project.id).unfinishedVideos.count == 1, "recording journal survives restart")
 let recorded = try record(url: movieURL, orientation: .portrait)
-let inspected = try await VideoFileInspector.inspect(movieURL)
+let inspected = try await VideoFileInspector.inspect(movieURL, expected: recorded)
 let saved = try store.finishVideo(projectID: project.id, videoID: pending.id,
     details: VideoDetails(width: inspected.width, height: inspected.height, duration: inspected.duration,
         frames: recorded.frames, firstARTimestamp: recorded.firstARTimestamp, orientation: recorded.orientation, stopReason: recorded.stopReason))
