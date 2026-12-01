@@ -1,0 +1,44 @@
+name: Ghost source evidence
+on:
+  push:
+    branches: [ghost]
+    paths:
+      - '.github/workflows/ghost-evidence.yml'
+  pull_request:
+    branches: [beta]
+permissions:
+  contents: read
+jobs:
+  source-evidence:
+    if: github.event_name == 'push' || github.head_ref == 'ghost'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Compare source against stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          base=$(git rev-parse FETCH_HEAD)
+          candidate=$(git rev-parse HEAD)
+          common=$(git merge-base "$base" "$candidate")
+          {
+            echo '## Ghost source evidence'
+            printf 'Stable SHA: %s\n\nCandidate SHA: %s\n\nCommon ancestor: %s\n\n' "$base" "$candidate" "$common"
+            echo '### Changed files'
+            echo '~~~'
+            git diff --stat "$base" "$candidate"
+            git diff --name-status "$base" "$candidate"
+            echo '~~~'
+            echo 'Source comparison only; no app tests, signing, installation or physical verification.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          git diff --check "$common" "$candidate"
+          if ! git merge-base --is-ancestor "$base" "$candidate"; then
+            echo 'Stable has changes missing from candidate. Reconcile before promotion.'
+            exit 1
+          fi
