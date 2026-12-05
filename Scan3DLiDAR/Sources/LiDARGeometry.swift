@@ -17,7 +17,7 @@ enum LiDARDepthSampler {
 /// Export mesh currently reported by ARKit, bounded to a radius around the locked target.
 /// The result includes scene geometry; it is neither a segmented object nor a watertight solid.
 enum LiDARSceneMesh {
-    static func export(frame: ARFrame, target: CloudVertex, radius: Float = 0.75) -> (Data, Int) {
+    static func export(frame: ARFrame, target: CloudVertex, radius: Float = 0.75) -> GeometryExport.OBJResult {
         var vertices: [CloudVertex] = []
         var triangles: [(Int,Int,Int)] = []
         let radius2 = radius*radius
@@ -64,6 +64,6 @@ enum LiDARSceneMesh {
             if triangles.count >= 160_000 { break }
         }
         let result = GeometryExport.validatedOBJ(vertices:vertices,triangles:triangles)
-        return (result.data,result.triangleCount)
+        return result
     }
 }
