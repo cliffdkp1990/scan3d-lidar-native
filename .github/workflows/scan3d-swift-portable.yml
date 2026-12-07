@@ -63,4 +63,5 @@ jobs:
           check automatic Sources/AutomaticCapture.swift Tests/automatic/main.swift
           check sensor-diagnostic Sources/SensorDiagnostic.swift Tests/sensor-diagnostic/main.swift
           check depth-source Sources/LiDARDepthFallbackPolicy.swift Tests/depth-source/main.swift
+          check foreground Sources/ForegroundHint.swift Tests/foreground/main.swift
           echo "Portable suites passed on: $SCAN3D_SOURCE_COMMIT"
