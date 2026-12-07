@@ -50,6 +50,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var qualityTimestamp: TimeInterval?
     // An actual ARSession delegate callback, not an old cached session frame.
     private var lastPhysicalFrameAt: Date?
+    private var frameWatchdog = CameraFrameWatchdog()
     private var lastQualityTime: TimeInterval = -1
     private var qualityBusy = false
     private var qualityGeneration = UUID()
@@ -284,12 +285,26 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             config.sceneReconstruction = .meshWithClassification
         }
+        lastPhysicalFrameAt = nil
+        frameWatchdog.start(at: ProcessInfo.processInfo.systemUptime)
         session.run(config, options: previousTimestamp == nil ? [.resetTracking, .removeExistingAnchors] : [])
         running = true
         trackingText = "Starter ARKit …"
     }
 
+    /// Called on the main thread while the capture UI is active.
+    /// Pause once and offer deliberate recovery; never loop restarts or reuse world coordinates.
+    func checkCameraFrameHealth() {
+        guard !isStudioFixture, frameWatchdog.stalled(at: ProcessInfo.processInfo.systemUptime,
+            active: running, suspended: captureSuspended, busy: savingPhoto || videoState == .preparing || videoState == .finishing) else { return }
+        stop()
+        cameraIssue = "Kameraet sender ikke nye billeder. Gemte optagelser er bevaret. Tryk Start kamera, og lås genstanden igen."
+        trackingText = "Ingen nye kamerabilleder"
+        guidanceText = cameraIssue ?? trackingText
+    }
+
     func stop() {
+        frameWatchdog.stop()
         cameraPermissionRequestID=nil
         lastPhysicalFrameAt=nil
         invalidateQuality()
@@ -554,6 +569,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        guard self.session === session, running else { return }
+        frameWatchdog.stop()
         lastPhysicalFrameAt=nil
         invalidateQuality()
         stopVideo(reason: "sessionError")
@@ -568,6 +585,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        guard self.session === session, running else { return }
+        frameWatchdog.stop()
         lastPhysicalFrameAt=nil
         invalidateQuality()
         stopVideo(reason: "sessionInterrupted")
@@ -581,11 +600,13 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
+        guard self.session === session, !running, cameraIssue != nil else { return }
         trackingText = "Tryk Fortsæt og lås objektet igen. Tidligere optagelser ligger i Mine scanninger."
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        DispatchQueue.main.async { self.trackingText = self.name(for: camera.trackingState) }
+        guard self.session === session, running else { return }
+        trackingText = name(for: camera.trackingState)
     }
 
     private func name(for tracking: ARCamera.TrackingState) -> String {
@@ -676,6 +697,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard Self.supportsLiDAR, running, self.session === session else { return }
         lastPhysicalFrameAt = Date()
+        frameWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
         if videoState == .recording {
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical { stopVideo(reason: "thermal") }
