@@ -134,6 +134,56 @@ struct GeometryPreview {
         return GeometryPreview(vertices: vertices, triangles: triangles, sizeMeters: size)
     }
 
+    struct MeshAudit: Equatable {
+        let components: Int
+        let boundaryEdges: Int
+        let nonManifoldEdges: Int
+    }
+
+    /// Indexed topology only: shared vertices define components. Coincident
+    /// vertices in separate ARKit anchors are not welded. No print certification.
+    func meshAudit() throws -> MeshAudit? {
+        guard !isPointCloud else { return nil }
+        var parent = Array(vertices.indices)
+        var rank = [UInt8](repeating: 0, count: vertices.count)
+        func root(_ index: Int) -> Int {
+            var i = index
+            while parent[i] != i {
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            }
+            return i
+        }
+        var components = vertices.count
+        func join(_ a: Int, _ b: Int) {
+            let x = root(a), y = root(b)
+            guard x != y else { return }
+            if rank[x] < rank[y] { parent[x] = y }
+            else {
+                parent[y] = x
+                if rank[x] == rank[y] { rank[x] += 1 }
+            }
+            components -= 1
+        }
+        var edges: [UInt64: Int] = [:]
+        func record(_ a: UInt32, _ b: UInt32) {
+            let key = (UInt64(min(a,b)) << 32) | UInt64(max(a,b))
+            edges[key, default: 0] += 1
+        }
+        for i in stride(from: 0, to: triangles.count, by: 3) {
+            if i % 3072 == 0 { try Task.checkCancellation() }
+            let a = triangles[i], b = triangles[i+1], c = triangles[i+2]
+            join(Int(a), Int(b)); join(Int(b), Int(c))
+            record(a,b); record(b,c); record(c,a)
+        }
+        var boundary = 0, nonManifold = 0
+        for count in edges.values {
+            if count == 1 { boundary += 1 }
+            else if count > 2 { nonManifold += 1 }
+        }
+        return MeshAudit(components:components,boundaryEdges:boundary,nonManifoldEdges:nonManifold)
+    }
+
     /// Normalized display data. Points stay points; no artificial surface is reconstructed.
     func displayGeometry() throws -> (positions: [SIMD3<Float>], indices: [UInt32], displayedPoints: Int) {
         let lower = vertices.reduce(vertices[0]) { SIMD3(min($0.x,$1.x), min($0.y,$1.y), min($0.z,$1.z)) }
