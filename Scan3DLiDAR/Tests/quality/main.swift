@@ -15,6 +15,20 @@ check(LumaQuality.measure(flat,width:96)?.condition.allowsCapture == true,"low t
 check(LumaQuality.measure(checker,width:96)?.condition == .ready,"structured, well-lit image")
 check(LumaQuality.measure([1,2],width:2)==nil,"invalid dimensions")
 check(LumaQuality.measure(black,width:Int.max)==nil,"hostile width cannot overflow")
+// Compare every statistic against the original multi-pass formula.
+let mixed = (0..<9216).map { UInt8(($0 * 73 + 19) % 256) }
+let nearFlat = (0..<9216).map { UInt8($0 == 0 ? 127 : 128) }
+let clipped = (0..<9216).map { UInt8($0 % 2 == 0 ? 11 : 246) }
+for pixels in [black, white, flat, checker, mixed, nearFlat, clipped] {
+    guard let quality = LumaQuality.measure(pixels, width: 96) else { fatalError("Missing luma statistics") }
+    let n = Double(pixels.count)
+    let mean = pixels.reduce(0.0) { $0 + Double($1) } / n
+    let deviation = sqrt(pixels.reduce(0.0) { $0 + pow(Double($1)-mean, 2) } / n)
+    check(abs(quality.mean - mean) < 1e-10, "optimized mean equals reference")
+    check(abs(quality.deviation - deviation) < 1e-7, "optimized deviation equals reference")
+    check(quality.darkFraction == Double(pixels.filter { $0 < 12 }.count) / n, "dark clipping unchanged")
+    check(quality.brightFraction == Double(pixels.filter { $0 > 245 }.count) / n, "bright clipping unchanged")
+}
 check(!PhotoCondition.unavailable.allowsCapture,"unknown image quality cannot approve auto photo")
 check(!PhotoCondition.tooDark.allowsCapture && !PhotoCondition.tooBright.allowsCapture,"bad exposure blocks auto photo")
 let depth=DepthQuality.estimate(depths:Array(repeating:0.72,count:25),confidence:Array(repeating:2,count:25))
