@@ -1,4 +1,5 @@
 import ARKit
+import Combine
 import RealityKit
 import SwiftUI
 
@@ -70,6 +71,9 @@ struct ContentView: View {
         .sheet(isPresented:$librarySheet) { ScanLibraryView(engine: engine) }
         .sheet(isPresented:$diagnosticSheet) { sensorDiagnosticView.presentationDragIndicator(.visible) }
         .onAppear { engine.prepareStudioFixtureIfNeeded(); engine.refreshLibrary() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            if scenePhase == .active { engine.checkCameraFrameHealth() }
+        }
         .onChange(of:resultSheet) { _,_ in updateCaptureSuspension() }
         .onChange(of:retakeSheet) { _,_ in updateCaptureSuspension() }
         .onChange(of:librarySheet) { _,_ in updateCaptureSuspension() }

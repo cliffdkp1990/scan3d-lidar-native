@@ -123,3 +123,24 @@ struct PhotoCaptureLifecycle {
         return true
     }
 }
+
+/// Monotonic uptime, independent of ARKit frame timestamps and wall-clock changes.
+/// A startup grace period is longer than the tolerated gap after the first frame.
+struct CameraFrameWatchdog {
+    private(set) var startedAt: TimeInterval?
+    private(set) var lastFrameAt: TimeInterval?
+    mutating func start(at now: TimeInterval) {
+        startedAt = now.isFinite && now >= 0 ? now : nil
+        lastFrameAt = nil
+    }
+    mutating func stop() { startedAt = nil; lastFrameAt = nil }
+    mutating func received(at now: TimeInterval) {
+        guard let start = startedAt, now.isFinite, now >= (lastFrameAt ?? start) else { return }
+        lastFrameAt = now
+    }
+    func stalled(at now: TimeInterval, active: Bool, suspended: Bool, busy: Bool) -> Bool {
+        guard active, !suspended, !busy, let start = startedAt,
+              now.isFinite, now >= (lastFrameAt ?? start) else { return false }
+        return now - (lastFrameAt ?? start) >= (lastFrameAt == nil ? 12 : 5)
+    }
+}
