@@ -153,7 +153,7 @@ final class CaptureStudioUITests:XCTestCase {
         let open=app.buttons["Se seneste gemte 3D-data"]
         for _ in 0..<3 { if open.isHittable { break };app.swipeUp() }
         XCTAssertTrue(open.waitForExistence(timeout:10));open.tap()
-        XCTAssertTrue(app.staticTexts["Målt LiDAR-mesh"].waitForExistence(timeout:20))
+        XCTAssertTrue(app.staticTexts["ARKit-mesh (beregnede flader)"].waitForExistence(timeout:20))
         XCTAssertFalse(app.staticTexts["Kan ikke vise 3D-filen"].exists)
         let viewport=app.descendants(matching:.any).matching(identifier:"geometry-viewport").firstMatch
         XCTAssertTrue(viewport.waitForExistence(timeout:10))
