@@ -61,6 +61,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var previousForward: ScanPoint?
     private var previousUp: ScanPoint?
     private var lastProjectionTime: TimeInterval = -1
+    private var lastGuidanceFrameTime: TimeInterval = -1
+    @Published private(set) var energyStatus = "Klar"
     private let qualityQueue = DispatchQueue(label: "dk.scan3d.image-quality", qos: .userInitiated)
     private let cloud = PointCollector()
     private var depthPointsBySlot: [Int: [CloudVertex]] = [:]
@@ -305,6 +307,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         stopCamera(videoReason: "thermal")
         cameraIssue = "iOS melder høj varmebelastning. Kamera og LiDAR er sat på pause. Lad telefonen køle af, og start kameraet igen."
         trackingText = "Temperaturpause"
+        energyStatus = "Temperaturpause"
         guidanceText = cameraIssue ?? "Temperaturpause"
     }
 
@@ -356,7 +359,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func resetMission() {
-        guard !savingPhoto, !videoBusy else { return }
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
         invalidateQuality()
         activeProject = nil
         meshSnapshot = nil
@@ -656,6 +659,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         focusAdjusting=false
         trackingNormal=false; depthReliable=false
         lastProjectionTime = -1
+        lastGuidanceFrameTime = -1
     }
 
     private func updateImageQuality(_ frame: ARFrame) {
@@ -693,7 +697,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         guard surfaceMode == .surfaces, missionTargetLocked,
               !captureSuspended, trackingNormal,
-              thermal != .serious && thermal != .critical,
+              thermal == .nominal,
               let targetPoint, viewportSize.width > 0, viewportSize.height > 0 else {
             if !surfacePreview.isEmpty { surfacePreview = .empty }
             lastSurfacePreviewTime = -1
@@ -714,6 +718,9 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         lastPhysicalFrameAt = Date()
+        let thermal = ProcessInfo.processInfo.thermalState
+        let status = thermal == .nominal ? "Normal belastning" : "Energisparetilstand"
+        if energyStatus != status { energyStatus = status }
         // Video is an exclusive capture mode: no photo, depth sampling for photos,
         // mission evaluation or optional image analysis while the encoder is active.
         if videoBusy {
@@ -727,6 +734,10 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             if !surfacePreview.isEmpty { surfacePreview = .empty }
             return
         }
+        // Limit our own guidance/analysis loop, not ARKit sensor acquisition.
+        let interval: TimeInterval = thermal == .nominal ? 1.0/15.0 : 1.0/8.0
+        guard lastGuidanceFrameTime < 0 || frame.timestamp-lastGuidanceFrameTime >= interval else { return }
+        lastGuidanceFrameTime = frame.timestamp
         let t = frame.camera.transform.columns.3
         let position = SIMD3<Float>(t.x, t.y, t.z)
         let estimate=LiDARFrameQuality.center(frame)
@@ -824,14 +835,13 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         else if let d = depth, d > 1.6 { moveAdvice = "Gå lidt tættere på motivet." }
         else if depth == nil { moveAdvice = "Ret kameraet mod en synlig, ikke-blank overflade." }
         else { moveAdvice = "God afstand. Gå langsomt rundt og bevar overlap." }
-        DispatchQueue.main.async {
-            self.distanceText = distanceString
-            self.positionText = positionString
-            if self.targetPoint == nil { self.guidanceText = moveAdvice }
-        }
+        // ARSession delegate already runs on the main queue. Avoid redundant queued UI work.
+        if distanceText != distanceString { distanceText = distanceString }
+        if positionText != positionString { positionText = positionString }
+        if targetPoint == nil && guidanceText != moveAdvice { guidanceText = moveAdvice }
         // Throttle Vision inference to ~1 frame/s to avoid saturating iPhone CPU/GPU.
         let timestamp = frame.timestamp
-        if analyzeSubject && !savingPhoto && !captureSuspended && !missionTargetLocked && timestamp - lastVisionTime > 1.0 && !visionBusy {
+        if thermal == .nominal && analyzeSubject && !savingPhoto && !captureSuspended && !missionTargetLocked && timestamp - lastVisionTime > 1.0 && !visionBusy {
             lastVisionTime = timestamp
             visionBusy = true
             let image = frame.capturedImage
