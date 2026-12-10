@@ -161,13 +161,13 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent).tint(Atelier.rose)
                     .disabled(engine.savingPhoto || engine.videoBusy || engine.processingExport)
                     Button { engine.exportOBJ() } label: {
-                        Label("Gem live ARKit-mesh som OBJ",systemImage:"square.3.layers.3d")
+                        Label("Afslut scanning og gem OBJ",systemImage:"square.3.layers.3d")
                             .frame(maxWidth:.infinity,minHeight:51)
                     }
                     .buttonStyle(.bordered).tint(Atelier.rose)
-                    .disabled(engine.savingPhoto || engine.videoBusy || engine.processingExport || !engine.running)
+                    .disabled(engine.savingPhoto || engine.videoBusy || engine.processingExport || !engine.canExportOBJ)
                     if engine.processingExport { ProgressView("Bearbejder med kamera slukket") }
-                    Text("PLY afslutter optagelsen. Den nuværende OBJ-funktion kræver stadig aktiv scanning; gem den først, hvis du har brug for den.").font(.footnote).foregroundStyle(Atelier.muted)
+                    Text("Begge eksporter stopper kameraet. Vælg OBJ først, hvis du ønsker både OBJ og PLY. Mesh kopieres fra ARKit ved afslutning; gemt PLY kan eksporteres bagefter.").font(.footnote).foregroundStyle(Atelier.muted)
                     Text(engine.exportMessage).font(.subheadline).foregroundStyle(Atelier.muted)
                     if let project = engine.projects.first(where: { $0.id == engine.activeProject?.id }),
                        let model = project.exports.last?.file ?? project.captures.last?.pointCloud {
