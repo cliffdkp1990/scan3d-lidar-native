@@ -90,6 +90,18 @@ private struct ScanProjectView: View {
                     }.padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
                 }
                 if !recoveryMessage.isEmpty { Text(recoveryMessage).font(.footnote) }
+                if project.meshCheckpoint != nil {
+                    Label("Gemt 3D-mesh til bearbejdning", systemImage: "externaldrive.badge.checkmark")
+                        .font(.headline)
+                    Button(engine.processingExport ? "Bearbejder …" : "Bearbejd gemt mesh til OBJ") {
+                        engine.exportStoredOBJ(projectID: project.id)
+                    }
+                    .disabled(engine.processingExport || engine.savingPhoto || engine.videoBusy)
+                    .buttonStyle(.borderedProminent)
+                    Text("Stopper kameraet, hvis det er aktivt. Ingen ny scanning er nødvendig.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text(engine.exportMessage).font(.footnote)
+                }
                 if let latest = project.captures.last {
                     NavigationLink {
                         StoredGeometryViewer(file: latest.pointCloud, projectID: project.id, store: store)
