@@ -1185,49 +1185,70 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             meshSnapshot = snapshot
         }
         guard let snapshot = meshSnapshot else { return }
-        // Release live capture before expensive mesh validation or OBJ serialization.
         stop()
-        guard !thermalRequiresPause else {
-            exportMessage = "Mesh er kopieret i hukommelsen. Vent på afkøling før eksport."
-            return
-        }
-        let projectID = project.id
+        let checkpoint = MeshCheckpoint(projectID: project.id, coordinateSpaceID: project.coordinateSpaceID,
+            vertices: snapshot.vertices, triangles: snapshot.triangles)
+        processOBJ(projectID: project.id, newCheckpoint: checkpoint)
+    }
+
+    /// Reopened projects may be processed without relocalizing or starting ARKit.
+    func exportStoredOBJ(projectID: UUID) {
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
+        stop()
+        processOBJ(projectID: projectID, newCheckpoint: nil)
+    }
+
+    private func processOBJ(projectID: UUID, newCheckpoint: MeshCheckpoint?) {
         processingExport = true
-        exportMessage = "Kamera og LiDAR er stoppet. Kontrollerer 3D-mesh …"
+        exportMessage = "Kamera og LiDAR er stoppet. Klargør gemt 3D-mesh …"
         fileQueue.async { [weak self] in
             guard let self else { return }
             func finish(_ message: String) {
                 DispatchQueue.main.async {
                     self.processingExport = false
                     self.exportMessage = message
+                    self.refreshLibrary()
                 }
             }
-            let thermal = ProcessInfo.processInfo.thermalState
-            guard thermal != .serious && thermal != .critical else {
-                finish("OBJ-eksport sat på pause ved varme. Prøv igen efter afkøling.")
-                return
-            }
-            let result = GeometryExport.validatedOBJ(vertices:snapshot.vertices,triangles:snapshot.triangles)
-            guard result.triangleCount > 0 else {
-                finish("Ingen gyldige trekanter i den kopierede mesh. Gemte LiDAR-punkter er bevaret.")
-                return
-            }
-            let beforeSave = ProcessInfo.processInfo.thermalState
-            guard beforeSave != .serious && beforeSave != .critical else {
-                finish("OBJ-eksport sat på pause ved varme. Prøv igen efter afkøling.")
-                return
+            func coolEnough() -> Bool {
+                let state = ProcessInfo.processInfo.thermalState
+                return state != .serious && state != .critical
             }
             do {
+                let project = try self.projectStore.load(projectID)
+                let checkpoint: MeshCheckpoint
+                if let newCheckpoint {
+                    checkpoint = newCheckpoint
+                    guard checkpoint.validatedTriangles(projectID: projectID, coordinateSpaceID: project.coordinateSpaceID) != nil else {
+                        finish("Mesh-data er ugyldige. Gemte optagelser er bevaret.")
+                        return
+                    }
+                    // Commit the captured geometry before any heavy OBJ processing.
+                    try self.projectStore.saveMeshCheckpoint(projectID: projectID, data: JSONEncoder().encode(checkpoint))
+                } else {
+                    guard coolEnough() else { finish("Telefonen er varm. Prøv igen efter afkøling."); return }
+                    checkpoint = try JSONDecoder().decode(MeshCheckpoint.self, from: self.projectStore.loadMeshCheckpoint(projectID: projectID))
+                }
+                guard coolEnough() else { finish("Mesh er gemt. Fortsæt fra Mine scanninger efter afkøling."); return }
+                guard let triangles = checkpoint.validatedTriangles(projectID: projectID, coordinateSpaceID: project.coordinateSpaceID) else {
+                    finish("Mesh-data eller koordinatsystem er ugyldigt. Originalerne er bevaret.")
+                    return
+                }
+                let result = GeometryExport.validatedOBJ(vertices: checkpoint.vertices, triangles: triangles)
+                guard result.triangleCount > 0 else { finish("Ingen gyldige trekanter. Originalerne er bevaret."); return }
+                guard coolEnough() else { finish("OBJ sat på pause ved varme. Mesh er gemt til senere bearbejdning."); return }
                 let url = try self.projectStore.saveExport(projectID:projectID,data:result.data,ext:"obj")
                 DispatchQueue.main.async {
                     self.processingExport = false
-                    self.exportedTriangleCount = result.triangleCount
-                    self.exportedMeshURL = url
+                    if self.activeProject?.id == projectID {
+                        self.exportedTriangleCount = result.triangleCount
+                        self.exportedMeshURL = url
+                    }
                     self.exportMessage = "OBJ gemt uden aktivt kamera: \(result.triangleCount) ARKit-trekanter. Mesh kan have huller."
                     self.refreshLibrary()
                 }
             } catch {
-                finish("OBJ kunne ikke gemmes: \(error.localizedDescription)")
+                finish("OBJ eller mesh-checkpoint kunne ikke gemmes/læses: \(error.localizedDescription)")
             }
         }
     }
