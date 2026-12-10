@@ -86,4 +86,19 @@ try JSONSerialization.data(withJSONObject: json).write(to: manifestURL, options:
 denied("future schema") { _ = try store.load(other.id) }
 try store.verify(store.load(first.id))
 assertions += 1
-print("PASS \(assertions)/\(assertions) - durable projects, retakes, interrupted writes, integrity and restart")
+// Search and filters are read-only and preserve the original project.
+var searchable = try store.load(first.id)
+searchable.title = "Kéramik Vase 42"
+check(LibraryProjectFilter.all.includes(searchable, search: "  vase  KERAMIK "), "case, accents and multi-term search")
+check(LibraryProjectFilter.all.includes(searchable, search: " "), "empty search includes project")
+check(!LibraryProjectFilter.all.includes(searchable, search: "metal"), "unmatched term excludes project")
+check(!LibraryProjectFilter.all.includes(searchable, search: "vase metal"), "all terms must match")
+check(LibraryProjectFilter.exported.includes(searchable, search: ""), "exported project filter")
+check(!LibraryProjectFilter.exported.includes(other, search: ""), "empty project has no exports")
+check(LibraryProjectFilter.incompletePhotos.includes(searchable, search: ""), "retakes count only current photo slots")
+check(!LibraryProjectFilter.pendingVideo.includes(searchable, search: ""), "no pending videos")
+searchable.pendingVideos = [PendingVideo(id: UUID(), name: "fixture.mov", createdAt: Date(), failure: nil)]
+check(LibraryProjectFilter.pendingVideo.includes(searchable, search: "vase"), "pending video filter and search")
+check(!LibraryProjectFilter.pendingVideo.includes(searchable, search: "metal"), "filter respects search")
+try check(store.load(first.id).title != searchable.title, "filter never persists in-memory changes")
+print("PASS \(assertions)/\(assertions) - durable projects, retakes, interrupted writes, integrity, restart and search")

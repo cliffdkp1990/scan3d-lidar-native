@@ -15,6 +15,20 @@ check(LumaQuality.measure(flat,width:96)?.condition.allowsCapture == true,"low t
 check(LumaQuality.measure(checker,width:96)?.condition == .ready,"structured, well-lit image")
 check(LumaQuality.measure([1,2],width:2)==nil,"invalid dimensions")
 check(LumaQuality.measure(black,width:Int.max)==nil,"hostile width cannot overflow")
+// Compare every statistic against the original multi-pass formula.
+let mixed = (0..<9216).map { UInt8(($0 * 73 + 19) % 256) }
+let nearFlat = (0..<9216).map { UInt8($0 == 0 ? 127 : 128) }
+let clipped = (0..<9216).map { UInt8($0 % 2 == 0 ? 11 : 246) }
+for pixels in [black, white, flat, checker, mixed, nearFlat, clipped] {
+    guard let quality = LumaQuality.measure(pixels, width: 96) else { fatalError("Missing luma statistics") }
+    let n = Double(pixels.count)
+    let mean = pixels.reduce(0.0) { $0 + Double($1) } / n
+    let deviation = sqrt(pixels.reduce(0.0) { $0 + pow(Double($1)-mean, 2) } / n)
+    check(abs(quality.mean - mean) < 1e-10, "optimized mean equals reference")
+    check(abs(quality.deviation - deviation) < 1e-7, "optimized deviation equals reference")
+    check(quality.darkFraction == Double(pixels.filter { $0 < 12 }.count) / n, "dark clipping unchanged")
+    check(quality.brightFraction == Double(pixels.filter { $0 > 245 }.count) / n, "bright clipping unchanged")
+}
 check(!PhotoCondition.unavailable.allowsCapture,"unknown image quality cannot approve auto photo")
 check(!PhotoCondition.tooDark.allowsCapture && !PhotoCondition.tooBright.allowsCapture,"bad exposure blocks auto photo")
 let depth=DepthQuality.estimate(depths:Array(repeating:0.72,count:25),confidence:Array(repeating:2,count:25))
@@ -220,4 +234,24 @@ check(DepthBufferSampler.selected(smoothedDepth:depthMap,smoothedConfidence:conf
     rawDepth:rawDepthMap,rawConfidence:mismatch)?.origin == nil,
     "smoothed and raw invalid/mismatched dimensions cannot be silently mixed")
 
+// Deterministic uptime tests; no fake physical camera evidence.
+var watchdog = CameraFrameWatchdog()
+check(!watchdog.stalled(at: 100, active: true, suspended: false, busy: false), "unstarted watchdog is idle")
+watchdog.start(at: 100)
+check(!watchdog.stalled(at: 111.99, active: true, suspended: false, busy: false), "startup grace")
+check(watchdog.stalled(at: 112, active: true, suspended: false, busy: false), "silent startup timeout")
+watchdog.received(at: 104)
+check(!watchdog.stalled(at: 108.99, active: true, suspended: false, busy: false), "recent frame")
+check(watchdog.stalled(at: 109, active: true, suspended: false, busy: false), "stream stalls after five seconds")
+watchdog.received(at: 103)
+check(watchdog.lastFrameAt == 104, "out-of-order timestamp ignored")
+check(!watchdog.stalled(at: 120, active: false, suspended: false, busy: false), "inactive camera ignored")
+check(!watchdog.stalled(at: 120, active: true, suspended: true, busy: false), "suspended capture ignored")
+check(!watchdog.stalled(at: 120, active: true, suspended: false, busy: true), "in-flight high-resolution capture ignored")
+check(!watchdog.stalled(at: .nan, active: true, suspended: false, busy: false), "invalid clock ignored")
+watchdog.stop()
+watchdog.received(at: 121)
+check(watchdog.lastFrameAt == nil, "late frame cannot revive stopped watchdog")
+watchdog.start(at: 130)
+check(!watchdog.stalled(at: 131, active: true, suspended: false, busy: false), "restart gets fresh grace period")
 print("PASS \(count)/\(count) image planes, actual depth buffers, camera calibration, metric exports, capture quality and lifecycle")
