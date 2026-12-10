@@ -1117,16 +1117,16 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         let roi = CloudVertex(x:Float(p.x),y:Float(p.y),z:Float(p.z))
-        let (data,count) = LiDARSceneMesh.export(frame:frame,target:roi)
-        guard count > 0 else {
+        let result = LiDARSceneMesh.export(frame:frame,target:roi)
+        guard result.triangleCount > 0 else {
             exportMessage = "Mesh er endnu ikke opbygget i det låste område. Scan flere sider og prøv igen."
             return
         }
         do {
-            let url = try projectStore.saveExport(projectID: project.id, data: data, ext: "obj")
-            exportedTriangleCount = count
+            let url = try projectStore.saveExport(projectID: project.id, data: result.data, ext: "obj")
+            exportedTriangleCount = result.triangleCount
             exportedMeshURL = url
-            exportMessage = "OBJ gemt: \(count) ARKit-trekanter. Mesh kan have huller."
+            exportMessage = "OBJ gemt: \(result.triangleCount) ARKit-trekanter. \(result.edgeAudit.summaryDA) Kun indekseret kantkontrol – ikke godkendt til 3D-print."
             refreshLibrary()
         } catch { exportMessage = "OBJ kunne ikke gemmes: \(error.localizedDescription)" }
     }
