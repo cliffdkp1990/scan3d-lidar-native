@@ -73,4 +73,19 @@ for first in permutations {
 }
 cloud.clear()
 check(cloud.count == 0,"nulstil")
+let meshProject = UUID(), meshSpace = UUID()
+let checkpoint = MeshCheckpoint(projectID: meshProject, coordinateSpaceID: meshSpace,
+    vertices: [zero,vx,vy], triangles: [(0,1,2)])
+let restoredCheckpoint = try JSONDecoder().decode(MeshCheckpoint.self, from: JSONEncoder().encode(checkpoint))
+let restoredFaces = restoredCheckpoint.validatedTriangles(projectID: meshProject, coordinateSpaceID: meshSpace)
+check(restoredFaces?.count == 1, "mesh checkpoint roundtrip")
+check(restoredCheckpoint.validatedTriangles(projectID: UUID(), coordinateSpaceID: meshSpace) == nil, "wrong project rejected")
+check(restoredCheckpoint.validatedTriangles(projectID: meshProject, coordinateSpaceID: UUID()) == nil, "wrong coordinate space rejected")
+let badCheckpoint = MeshCheckpoint(projectID: meshProject, coordinateSpaceID: meshSpace,
+    vertices: [zero,vx,vy], triangles: [(0,1,3)])
+check(badCheckpoint.validatedTriangles(projectID: meshProject, coordinateSpaceID: meshSpace) == nil, "invalid checkpoint index rejected")
+if let restoredFaces {
+    check(GeometryExport.validatedOBJ(vertices: restoredCheckpoint.vertices, triangles: restoredFaces).data ==
+        GeometryExport.validatedOBJ(vertices: [zero,vx,vy], triangles: [(0,1,2)]).data, "offline OBJ is identical")
+} else { fatalError("missing restored faces") }
 print("PASS \(count)/\(count) point-cloud / PLY / OBJ")
