@@ -155,17 +155,19 @@ struct ContentView: View {
                     Text("Eksportér din scanning")
                         .font(.title3.bold()).foregroundStyle(.white)
                     Button { engine.exportPLY() } label: {
-                        Label("Gem punktsky som PLY",systemImage:"circle.hexagongrid.fill")
+                        Label("Afslut scanning og gem PLY",systemImage:"circle.hexagongrid.fill")
                             .frame(maxWidth:.infinity,minHeight:51)
                     }
                     .buttonStyle(.borderedProminent).tint(Atelier.rose)
-                    .disabled(engine.savingPhoto)
+                    .disabled(engine.savingPhoto || engine.videoBusy || engine.processingExport)
                     Button { engine.exportOBJ() } label: {
-                        Label("Gem 3D-mesh som OBJ",systemImage:"square.3.layers.3d")
+                        Label("Afslut scanning og gem OBJ",systemImage:"square.3.layers.3d")
                             .frame(maxWidth:.infinity,minHeight:51)
                     }
                     .buttonStyle(.bordered).tint(Atelier.rose)
-                    .disabled(engine.savingPhoto)
+                    .disabled(engine.savingPhoto || engine.videoBusy || engine.processingExport || !engine.canExportOBJ)
+                    if engine.processingExport { ProgressView("Bearbejder med kamera slukket") }
+                    Text("Begge eksporter stopper kameraet. Vælg OBJ først, hvis du ønsker både OBJ og PLY. Mesh kopieres fra ARKit ved afslutning; gemt PLY kan eksporteres bagefter.").font(.footnote).foregroundStyle(Atelier.muted)
                     Text(engine.exportMessage).font(.subheadline).foregroundStyle(Atelier.muted)
                     if let project = engine.projects.first(where: { $0.id == engine.activeProject?.id }),
                        let model = project.exports.last?.file ?? project.captures.last?.pointCloud {

@@ -25,6 +25,9 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var exportedMeshURL: URL?
     @Published var exportedTriangleCount = 0
     @Published var exportMessage = "Tag billeder fra flere vinkler for at opbygge en LiDAR-punktsky."
+    @Published private(set) var processingExport = false
+    private var meshSnapshot: LiDARSceneMesh.Snapshot?
+    var canExportOBJ: Bool { running || meshSnapshot != nil }
     @Published var surfaceMode: SurfaceVisualizationMode = .natural
     @Published private(set) var surfacePreview: SurfacePreviewFrame = .empty
     var showWireframe: Bool { surfaceMode == .wireframe }
@@ -58,6 +61,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var previousForward: ScanPoint?
     private var previousUp: ScanPoint?
     private var lastProjectionTime: TimeInterval = -1
+    private var lastGuidanceFrameTime: TimeInterval = -1
+    @Published private(set) var energyStatus = "Klar"
     private let qualityQueue = DispatchQueue(label: "dk.scan3d.image-quality", qos: .userInitiated)
     private let cloud = PointCollector()
     private var depthPointsBySlot: [Int: [CloudVertex]] = [:]
@@ -113,9 +118,9 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var projects: [ScanProject] = []
     @Published private(set) var libraryMessage = ""
     @Published private(set) var captureSuspended = false
-    @Published var automaticVideo = true
+    @Published var automaticVideo = false
     @Published private(set) var videoState: ScanVideoState = .idle
-    @Published private(set) var videoMessage = "Video starter sammen med et nyt låst objekt. Ingen lyd optages."
+    @Published private(set) var videoMessage = "Video er valgfri og starter ikke automatisk som standard. Ingen lyd optages."
     private var videoRecorder: VideoRecorder?
     private var pendingVideoStop: String?
     private var pendingAutomaticVideoStart = false
@@ -202,8 +207,12 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func start(using session: ARSession) {
-        guard !savingPhoto, !videoBusy else { return }
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
         self.session=session
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
         let permission=AVCaptureDevice.authorizationStatus(for:.video)
         if permission == .notDetermined {
             // Request only once per active session. Never start ARKit using black
@@ -289,11 +298,27 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         trackingText = "Starter ARKit …"
     }
 
-    func stop() {
+    private var thermalRequiresPause: Bool {
+        let state = ProcessInfo.processInfo.thermalState
+        return state == .serious || state == .critical
+    }
+
+    private func pauseForThermalProtection() {
+        stopCamera(videoReason: "thermal")
+        cameraIssue = "iOS melder høj varmebelastning. Kamera og LiDAR er sat på pause. Lad telefonen køle af, og start kameraet igen."
+        trackingText = "Temperaturpause"
+        energyStatus = "Temperaturpause"
+        guidanceText = cameraIssue ?? "Temperaturpause"
+    }
+
+    func stop() { stopCamera(videoReason: "cameraPaused") }
+
+    private func stopCamera(videoReason: String) {
         cameraPermissionRequestID=nil
         lastPhysicalFrameAt=nil
         invalidateQuality()
-        stopVideo(reason: "cameraPaused")
+        pendingAutomaticVideoStart = false
+        stopVideo(reason: videoReason)
         session?.pause()
         surfacePreview = .empty
         lastSurfacePreviewTime = -1
@@ -334,9 +359,10 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func resetMission() {
-        guard !savingPhoto, !videoBusy else { return }
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
         invalidateQuality()
         activeProject = nil
+        meshSnapshot = nil
         automaticCapture.reset()
         savedCount = 0
         lastPhotoURL = nil
@@ -401,6 +427,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         automaticCapture.reset()
+        meshSnapshot = nil
         targetPoint = ScanPoint(x:Double(world.x),y:Double(world.y),z:Double(world.z))
         cloud.clear()
         depthPointsBySlot.removeAll()
@@ -431,6 +458,14 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func startVideo() {
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
+        guard !savingPhoto else {
+            videoMessage = "Vent til fotoet er gemt, før du starter video."
+            return
+        }
         guard !videoBusy, running, !captureSuspended, let projectID = activeProject?.id else {
             videoMessage = "Lås først et objekt med kameraet aktivt."
             return
@@ -444,6 +479,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         default: orientation = .portrait
         }
         videoState = .preparing
+        missionReady = false
+        stableSince = nil
         pendingVideoStop = nil
         videoMessage = "Klargør video …"
         fileQueue.async { [weak self] in
@@ -622,10 +659,11 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         focusAdjusting=false
         trackingNormal=false; depthReliable=false
         lastProjectionTime = -1
+        lastGuidanceFrameTime = -1
     }
 
     private func updateImageQuality(_ frame: ARFrame) {
-        guard !qualityBusy, !captureSuspended, frame.timestamp-lastQualityTime >= 0.25 else { return }
+        guard !qualityBusy, !savingPhoto, !captureSuspended, frame.timestamp-lastQualityTime >= 0.25 else { return }
         qualityBusy=true; lastQualityTime=frame.timestamp
         let buffer=frame.capturedImage, timestamp=frame.timestamp, generation=qualityGeneration
         qualityQueue.async { [weak self] in
@@ -659,7 +697,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         guard surfaceMode == .surfaces, missionTargetLocked,
               !captureSuspended, trackingNormal,
-              thermal != .serious && thermal != .critical,
+              thermal == .nominal,
               let targetPoint, viewportSize.width > 0, viewportSize.height > 0 else {
             if !surfacePreview.isEmpty { surfacePreview = .empty }
             lastSurfacePreviewTime = -1
@@ -675,12 +713,31 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard Self.supportsLiDAR, running, self.session === session else { return }
-        lastPhysicalFrameAt = Date()
-        if videoState == .recording {
-            let thermal = ProcessInfo.processInfo.thermalState
-            if thermal == .serious || thermal == .critical { stopVideo(reason: "thermal") }
-            else if !captureSuspended { videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp) }
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
         }
+        lastPhysicalFrameAt = Date()
+        let thermal = ProcessInfo.processInfo.thermalState
+        let status = thermal == .nominal ? "Normal belastning" : "Energisparetilstand"
+        if energyStatus != status { energyStatus = status }
+        // Video is an exclusive capture mode: no photo, depth sampling for photos,
+        // mission evaluation or optional image analysis while the encoder is active.
+        if videoBusy {
+            if videoState == .recording && !captureSuspended {
+                videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp)
+            }
+            if missionReady { missionReady = false }
+            stableSince = nil
+            previousCamera = nil
+            previousTimestamp = nil
+            if !surfacePreview.isEmpty { surfacePreview = .empty }
+            return
+        }
+        // Limit our own guidance/analysis loop, not ARKit sensor acquisition.
+        let interval: TimeInterval = thermal == .nominal ? 1.0/15.0 : 1.0/8.0
+        guard lastGuidanceFrameTime < 0 || frame.timestamp-lastGuidanceFrameTime >= interval else { return }
+        lastGuidanceFrameTime = frame.timestamp
         let t = frame.camera.transform.columns.3
         let position = SIMD3<Float>(t.x, t.y, t.z)
         let estimate=LiDARFrameQuality.center(frame)
@@ -778,14 +835,13 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         else if let d = depth, d > 1.6 { moveAdvice = "Gå lidt tættere på motivet." }
         else if depth == nil { moveAdvice = "Ret kameraet mod en synlig, ikke-blank overflade." }
         else { moveAdvice = "God afstand. Gå langsomt rundt og bevar overlap." }
-        DispatchQueue.main.async {
-            self.distanceText = distanceString
-            self.positionText = positionString
-            if self.targetPoint == nil { self.guidanceText = moveAdvice }
-        }
+        // ARSession delegate already runs on the main queue. Avoid redundant queued UI work.
+        if distanceText != distanceString { distanceText = distanceString }
+        if positionText != positionString { positionText = positionString }
+        if targetPoint == nil && guidanceText != moveAdvice { guidanceText = moveAdvice }
         // Throttle Vision inference to ~1 frame/s to avoid saturating iPhone CPU/GPU.
         let timestamp = frame.timestamp
-        if analyzeSubject && timestamp - lastVisionTime > 1.0 && !visionBusy {
+        if thermal == .nominal && analyzeSubject && !savingPhoto && !captureSuspended && !missionTargetLocked && timestamp - lastVisionTime > 1.0 && !visionBusy {
             lastVisionTime = timestamp
             visionBusy = true
             let image = frame.capturedImage
@@ -855,7 +911,11 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     /// One asynchronous request, one exact ARFrame, one project/slot token.
     func captureCurrentFrame() {
-        guard !savingPhoto, !captureSuspended, running, missionReady, let project=activeProject,
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
+        guard !videoBusy, !savingPhoto, !captureSuspended, running, missionReady, let project=activeProject,
               let slot=currentSlotIndex, let frame=session?.currentFrame,
               let token=photoLifecycle.begin(projectID:project.id,slot:slot,generation:qualityGeneration) else { return }
         savingPhoto=true
@@ -1051,43 +1111,156 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     /// Preserve existing export files even if a new ARKit session starts.
     /// The point cloud is session-relative, approximate and excludes textures.
     func exportPLY() {
-        guard !savingPhoto, let project = activeProject, cloud.count > 0 else {
+        guard !savingPhoto, !videoBusy, !processingExport else {
+            exportMessage = "Afslut den aktive optagelse eller eksport først."
+            return
+        }
+        guard let project = activeProject, cloud.count > 0 else {
             exportMessage = "Ingen LiDAR-punkter endnu. Lås et mål, og tag fotos med stabil sporing."
             return
         }
-        do {
-            let url = try projectStore.saveExport(projectID: project.id,
-                data: GeometryExport.ply(points: cloud.snapshot()), ext: "ply")
-            exportedCloudURL = url
-            exportMessage = "PLY eksporteret: \(cloud.count) virkelige LiDAR-punkter."
-            refreshLibrary()
-        } catch { exportMessage = "PLY kunne ikke gemmes: \(error.localizedDescription)" }
+        // Explicit phase boundary: stop the camera before serialization and file IO.
+        stop()
+        guard !thermalRequiresPause else {
+            exportMessage = "Telefonen er varm. Kameraet er stoppet. Gemte optagelser er bevaret; prøv eksport igen efter afkøling."
+            return
+        }
+        let points = cloud.snapshot()
+        let projectID = project.id
+        processingExport = true
+        exportMessage = "Kamera og LiDAR er stoppet. Bearbejder gemte punkter …"
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious && thermal != .critical else {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = "Eksport sat på pause ved varme. Gemte optagelser er bevaret."
+                }
+                return
+            }
+            do {
+                let data = GeometryExport.ply(points: points)
+                let thermalBeforeSave = ProcessInfo.processInfo.thermalState
+                guard thermalBeforeSave != .serious && thermalBeforeSave != .critical else {
+                    DispatchQueue.main.async {
+                        self.processingExport = false
+                        self.exportMessage = "Eksport sat på pause ved varme. Gemte optagelser er bevaret."
+                    }
+                    return
+                }
+                let url = try self.projectStore.saveExport(projectID: projectID, data: data, ext: "ply")
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportedCloudURL = url
+                    self.exportMessage = "PLY eksporteret uden aktivt kamera: \(points.count) målte LiDAR-punkter."
+                    self.refreshLibrary()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = "PLY kunne ikke gemmes: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     /// ARKit mesh can include nearby surfaces, even when clipped around a selected target.
     /// Export can contain holes and is not automatically 3D-printable.
     func exportOBJ() {
-        guard !savingPhoto, let project = activeProject, let p = targetPoint else {
-            exportMessage = "Lås først et mål med LiDAR, før du eksporterer rummets mesh."
+        guard !processingExport, !videoBusy, !savingPhoto, let project = activeProject, let p = targetPoint else {
+            exportMessage = "Lås først et mål med LiDAR, og afslut igangværende optagelse."
             return
         }
-        guard hasMeshSupport, let frame = session?.currentFrame else {
-            exportMessage = "Ingen ARKit-mesh til rådighed. Bevæg telefonen rundt om objektet."
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            exportMessage = "Vent til telefonen er kølet af. Gemte optagelser er bevaret."
             return
         }
-        let roi = CloudVertex(x:Float(p.x),y:Float(p.y),z:Float(p.z))
-        let (data,count) = LiDARSceneMesh.export(frame:frame,target:roi)
-        guard count > 0 else {
-            exportMessage = "Mesh er endnu ikke opbygget i det låste område. Scan flere sider og prøv igen."
-            return
+        if meshSnapshot == nil {
+            guard running, hasMeshSupport, let frame = session?.currentFrame else {
+                exportMessage = "Ingen gemt mesh i denne session. Brug PLY eller scan igen."
+                return
+            }
+            let roi = CloudVertex(x:Float(p.x),y:Float(p.y),z:Float(p.z))
+            guard let snapshot = LiDARSceneMesh.snapshot(frame:frame,target:roi) else {
+                pauseForThermalProtection()
+                exportMessage = "Mesh-kopiering afbrudt ved varme. Gemte fotos og punkter er bevaret."
+                return
+            }
+            guard !snapshot.triangles.isEmpty else {
+                exportMessage = "Mesh er endnu ikke opbygget i det låste område. Scan flere sider og prøv igen."
+                return
+            }
+            meshSnapshot = snapshot
         }
-        do {
-            let url = try projectStore.saveExport(projectID: project.id, data: data, ext: "obj")
-            exportedTriangleCount = count
-            exportedMeshURL = url
-            exportMessage = "OBJ gemt: \(count) ARKit-trekanter. Mesh kan have huller."
-            refreshLibrary()
-        } catch { exportMessage = "OBJ kunne ikke gemmes: \(error.localizedDescription)" }
+        guard let snapshot = meshSnapshot else { return }
+        stop()
+        let checkpoint = MeshCheckpoint(projectID: project.id, coordinateSpaceID: project.coordinateSpaceID,
+            vertices: snapshot.vertices, triangles: snapshot.triangles)
+        processOBJ(projectID: project.id, newCheckpoint: checkpoint)
+    }
+
+    /// Reopened projects may be processed without relocalizing or starting ARKit.
+    func exportStoredOBJ(projectID: UUID) {
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
+        stop()
+        processOBJ(projectID: projectID, newCheckpoint: nil)
+    }
+
+    private func processOBJ(projectID: UUID, newCheckpoint: MeshCheckpoint?) {
+        processingExport = true
+        exportMessage = "Kamera og LiDAR er stoppet. Klargør gemt 3D-mesh …"
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            func finish(_ message: String) {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = message
+                    self.refreshLibrary()
+                }
+            }
+            func coolEnough() -> Bool {
+                let state = ProcessInfo.processInfo.thermalState
+                return state != .serious && state != .critical
+            }
+            do {
+                let project = try self.projectStore.load(projectID)
+                let checkpoint: MeshCheckpoint
+                if let newCheckpoint {
+                    checkpoint = newCheckpoint
+                    guard checkpoint.validatedTriangles(projectID: projectID, coordinateSpaceID: project.coordinateSpaceID) != nil else {
+                        finish("Mesh-data er ugyldige. Gemte optagelser er bevaret.")
+                        return
+                    }
+                    // Commit the captured geometry before any heavy OBJ processing.
+                    try self.projectStore.saveMeshCheckpoint(projectID: projectID, data: JSONEncoder().encode(checkpoint))
+                } else {
+                    guard coolEnough() else { finish("Telefonen er varm. Prøv igen efter afkøling."); return }
+                    checkpoint = try JSONDecoder().decode(MeshCheckpoint.self, from: self.projectStore.loadMeshCheckpoint(projectID: projectID))
+                }
+                guard coolEnough() else { finish("Mesh er gemt. Fortsæt fra Mine scanninger efter afkøling."); return }
+                guard let triangles = checkpoint.validatedTriangles(projectID: projectID, coordinateSpaceID: project.coordinateSpaceID) else {
+                    finish("Mesh-data eller koordinatsystem er ugyldigt. Originalerne er bevaret.")
+                    return
+                }
+                let result = GeometryExport.validatedOBJ(vertices: checkpoint.vertices, triangles: triangles)
+                guard result.triangleCount > 0 else { finish("Ingen gyldige trekanter. Originalerne er bevaret."); return }
+                guard coolEnough() else { finish("OBJ sat på pause ved varme. Mesh er gemt til senere bearbejdning."); return }
+                let url = try self.projectStore.saveExport(projectID:projectID,data:result.data,ext:"obj")
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    if self.activeProject?.id == projectID {
+                        self.exportedTriangleCount = result.triangleCount
+                        self.exportedMeshURL = url
+                    }
+                    self.exportMessage = "OBJ gemt uden aktivt kamera: \(result.triangleCount) ARKit-trekanter. Mesh kan have huller."
+                    self.refreshLibrary()
+                }
+            } catch {
+                finish("OBJ eller mesh-checkpoint kunne ikke gemmes/læses: \(error.localizedDescription)")
+            }
+        }
     }
 
 }

@@ -86,4 +86,25 @@ try JSONSerialization.data(withJSONObject: json).write(to: manifestURL, options:
 denied("future schema") { _ = try store.load(other.id) }
 try store.verify(store.load(first.id))
 assertions += 1
+let meshData = Data("mesh checkpoint fixture".utf8)
+try store.saveMeshCheckpoint(projectID: first.id, data: meshData)
+let meshReopened = ProjectStore(root: root)
+try check(meshReopened.loadMeshCheckpoint(projectID: first.id) == meshData, "mesh survives reopening")
+let meshRecord = try meshReopened.load(first.id).meshCheckpoint!
+try check(meshReopened.load(first.id).allFiles.contains(meshRecord), "checkpoint included in integrity audit")
+var checkpointWrites = 0
+let checkpointFailing = ProjectStore(root: root) { data, url in
+    checkpointWrites += 1
+    if checkpointWrites == 2 { throw CocoaError(.fileWriteOutOfSpace) }
+    try data.write(to: url, options: .atomic)
+}
+denied("checkpoint manifest failure") {
+    try checkpointFailing.saveMeshCheckpoint(projectID: first.id, data: Data("replacement".utf8))
+}
+try check(meshReopened.loadMeshCheckpoint(projectID: first.id) == meshData, "prior checkpoint survives failed write")
+let meshURL = try meshReopened.fileURL(meshRecord, projectID: first.id)
+try Data(repeating: 0, count: meshData.count).write(to: meshURL, options: .atomic)
+denied("damaged mesh checkpoint") { _ = try meshReopened.loadMeshCheckpoint(projectID: first.id) }
+try meshData.write(to: meshURL, options: .atomic)
+try meshReopened.verify(meshReopened.load(first.id))
 print("PASS \(assertions)/\(assertions) - durable projects, retakes, interrupted writes, integrity and restart")
