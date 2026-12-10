@@ -62,6 +62,8 @@ struct ScanProject: Codable, Identifiable {
     // Optional fields keep original v1 manifests readable without migration.
     var videos: [StoredVideo]? = nil
     var pendingVideos: [PendingVideo]? = nil
+    // Immutable mesh checkpoint; optional for older manifests.
+    var meshCheckpoint: StoredScanFile? = nil
 
     var savedVideos: [StoredVideo] { videos ?? [] }
     var unfinishedVideos: [PendingVideo] { pendingVideos ?? [] }
@@ -72,6 +74,7 @@ struct ScanProject: Codable, Identifiable {
     var allFiles: [StoredScanFile] {
         captures.flatMap { [$0.photo, $0.metadata, $0.pointCloud] + [$0.thumbnail].compactMap { $0 } }
             + exports.map(\.file) + savedVideos.flatMap { [$0.file, $0.metadata] }
+            + [meshCheckpoint].compactMap { $0 }
     }
 }
 
@@ -173,6 +176,28 @@ final class ProjectStore {
         project.updatedAt = Date()
         try commit(project)
         return project
+    }
+
+    // The caller encodes a versioned, project-bound geometry snapshot.
+    // Publish only after the immutable asset has been written and verified.
+    func saveMeshCheckpoint(projectID: UUID, data: Data) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !data.isEmpty, data.count <= 32 * 1024 * 1024 else { throw ProjectStoreError.invalidFormat }
+        var project = try load(projectID)
+        let file = try write(data, name: "mesh-\(UUID().uuidString).json", projectID: projectID)
+        project.meshCheckpoint = file
+        project.updatedAt = Date()
+        try commit(project)
+    }
+
+    func loadMeshCheckpoint(projectID: UUID) throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        let project = try load(projectID)
+        guard let file = project.meshCheckpoint, file.bytes <= 32 * 1024 * 1024 else {
+            throw ProjectStoreError.invalidFormat
+        }
+        let url = try verifiedURL(file, projectID: projectID)
+        return try Data(contentsOf: url)
     }
 
     func saveExport(projectID: UUID, data: Data, ext: String) throws -> URL {
