@@ -26,6 +26,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var exportedTriangleCount = 0
     @Published var exportMessage = "Tag billeder fra flere vinkler for at opbygge en LiDAR-punktsky."
     @Published private(set) var processingExport = false
+    private var meshSnapshot: LiDARSceneMesh.Snapshot?
+    var canExportOBJ: Bool { running || meshSnapshot != nil }
     @Published var surfaceMode: SurfaceVisualizationMode = .natural
     @Published private(set) var surfacePreview: SurfacePreviewFrame = .empty
     var showWireframe: Bool { surfaceMode == .wireframe }
@@ -357,6 +359,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         guard !savingPhoto, !videoBusy else { return }
         invalidateQuality()
         activeProject = nil
+        meshSnapshot = nil
         automaticCapture.reset()
         savedCount = 0
         lastPhotoURL = nil
@@ -421,6 +424,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         automaticCapture.reset()
+        meshSnapshot = nil
         targetPoint = ScanPoint(x:Double(world.x),y:Double(world.y),z:Double(world.z))
         cloud.clear()
         depthPointsBySlot.removeAll()
@@ -1155,26 +1159,77 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     /// Export can contain holes and is not automatically 3D-printable.
     func exportOBJ() {
         guard !processingExport, !videoBusy, !savingPhoto, let project = activeProject, let p = targetPoint else {
-            exportMessage = "Lås først et mål med LiDAR, før du eksporterer rummets mesh."
+            exportMessage = "Lås først et mål med LiDAR, og afslut igangværende optagelse."
             return
         }
-        guard running, hasMeshSupport, let frame = session?.currentFrame else {
-            exportMessage = "Ingen ARKit-mesh til rådighed. Bevæg telefonen rundt om objektet."
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            exportMessage = "Vent til telefonen er kølet af. Gemte optagelser er bevaret."
             return
         }
-        let roi = CloudVertex(x:Float(p.x),y:Float(p.y),z:Float(p.z))
-        let (data,count) = LiDARSceneMesh.export(frame:frame,target:roi)
-        guard count > 0 else {
-            exportMessage = "Mesh er endnu ikke opbygget i det låste område. Scan flere sider og prøv igen."
+        if meshSnapshot == nil {
+            guard running, hasMeshSupport, let frame = session?.currentFrame else {
+                exportMessage = "Ingen gemt mesh i denne session. Brug PLY eller scan igen."
+                return
+            }
+            let roi = CloudVertex(x:Float(p.x),y:Float(p.y),z:Float(p.z))
+            guard let snapshot = LiDARSceneMesh.snapshot(frame:frame,target:roi) else {
+                pauseForThermalProtection()
+                exportMessage = "Mesh-kopiering afbrudt ved varme. Gemte fotos og punkter er bevaret."
+                return
+            }
+            guard !snapshot.triangles.isEmpty else {
+                exportMessage = "Mesh er endnu ikke opbygget i det låste område. Scan flere sider og prøv igen."
+                return
+            }
+            meshSnapshot = snapshot
+        }
+        guard let snapshot = meshSnapshot else { return }
+        // Release live capture before expensive mesh validation or OBJ serialization.
+        stop()
+        guard !thermalRequiresPause else {
+            exportMessage = "Mesh er kopieret i hukommelsen. Vent på afkøling før eksport."
             return
         }
-        do {
-            let url = try projectStore.saveExport(projectID: project.id, data: data, ext: "obj")
-            exportedTriangleCount = count
-            exportedMeshURL = url
-            exportMessage = "OBJ gemt: \(count) ARKit-trekanter. Mesh kan have huller."
-            refreshLibrary()
-        } catch { exportMessage = "OBJ kunne ikke gemmes: \(error.localizedDescription)" }
+        let projectID = project.id
+        processingExport = true
+        exportMessage = "Kamera og LiDAR er stoppet. Kontrollerer 3D-mesh …"
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            func finish(_ message: String) {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = message
+                }
+            }
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious && thermal != .critical else {
+                finish("OBJ-eksport sat på pause ved varme. Prøv igen efter afkøling.")
+                return
+            }
+            let result = GeometryExport.validatedOBJ(vertices:snapshot.vertices,triangles:snapshot.triangles)
+            guard result.triangleCount > 0 else {
+                finish("Ingen gyldige trekanter i den kopierede mesh. Gemte LiDAR-punkter er bevaret.")
+                return
+            }
+            let beforeSave = ProcessInfo.processInfo.thermalState
+            guard beforeSave != .serious && beforeSave != .critical else {
+                finish("OBJ-eksport sat på pause ved varme. Prøv igen efter afkøling.")
+                return
+            }
+            do {
+                let url = try self.projectStore.saveExport(projectID:projectID,data:result.data,ext:"obj")
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportedTriangleCount = result.triangleCount
+                    self.exportedMeshURL = url
+                    self.exportMessage = "OBJ gemt uden aktivt kamera: \(result.triangleCount) ARKit-trekanter. Mesh kan have huller."
+                    self.refreshLibrary()
+                }
+            } catch {
+                finish("OBJ kunne ikke gemmes: \(error.localizedDescription)")
+            }
+        }
     }
 
 }
