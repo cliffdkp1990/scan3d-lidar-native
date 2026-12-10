@@ -17,11 +17,19 @@ enum LiDARDepthSampler {
 /// Export mesh currently reported by ARKit, bounded to a radius around the locked target.
 /// The result includes scene geometry; it is neither a segmented object nor a watertight solid.
 enum LiDARSceneMesh {
-    static func export(frame: ARFrame, target: CloudVertex, radius: Float = 0.75) -> (Data, Int) {
+    /// Owned value data: no ARFrame, ARMeshAnchor or Metal buffer escapes capture.
+    struct Snapshot {
+        let vertices: [CloudVertex]
+        let triangles: [(Int, Int, Int)]
+    }
+
+    static func snapshot(frame: ARFrame, target: CloudVertex, radius: Float = 0.75) -> Snapshot? {
         var vertices: [CloudVertex] = []
         var triangles: [(Int,Int,Int)] = []
         let radius2 = radius*radius
         for anchor in frame.anchors.compactMap({ $0 as? ARMeshAnchor }) {
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious && thermal != .critical else { return nil }
             let mesh = anchor.geometry
             let source = mesh.vertices
             guard source.format == .float3, source.componentsPerVector == 3 else { continue }
@@ -43,6 +51,10 @@ enum LiDARSceneMesh {
             }
             var localToGlobal: [Int:Int] = [:]
             for face in 0..<faces.count {
+                if face % 256 == 0 {
+                    let thermal = ProcessInfo.processInfo.thermalState
+                    guard thermal != .serious && thermal != .critical else { return nil }
+                }
                 let ids = (0..<3).map { getIndex(face*3+$0) }
                 guard let p0 = worldPoint(ids[0]), let p1 = worldPoint(ids[1]), let p2 = worldPoint(ids[2]),
                       p0.finite && p1.finite && p2.finite,
@@ -63,7 +75,12 @@ enum LiDARSceneMesh {
             }
             if triangles.count >= 160_000 { break }
         }
-        let result = GeometryExport.validatedOBJ(vertices:vertices,triangles:triangles)
+        return Snapshot(vertices: vertices, triangles: triangles)
+    }
+
+    static func export(frame: ARFrame, target: CloudVertex, radius: Float = 0.75) -> (Data, Int) {
+        guard let captured = snapshot(frame: frame, target: target, radius: radius) else { return (Data(), 0) }
+        let result = GeometryExport.validatedOBJ(vertices:captured.vertices,triangles:captured.triangles)
         return (result.data,result.triangleCount)
     }
 }
