@@ -113,9 +113,9 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var projects: [ScanProject] = []
     @Published private(set) var libraryMessage = ""
     @Published private(set) var captureSuspended = false
-    @Published var automaticVideo = true
+    @Published var automaticVideo = false
     @Published private(set) var videoState: ScanVideoState = .idle
-    @Published private(set) var videoMessage = "Video starter sammen med et nyt låst objekt. Ingen lyd optages."
+    @Published private(set) var videoMessage = "Video er valgfri og starter ikke automatisk som standard. Ingen lyd optages."
     private var videoRecorder: VideoRecorder?
     private var pendingVideoStop: String?
     private var pendingAutomaticVideoStart = false
@@ -204,6 +204,10 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     func start(using session: ARSession) {
         guard !savingPhoto, !videoBusy else { return }
         self.session=session
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
         let permission=AVCaptureDevice.authorizationStatus(for:.video)
         if permission == .notDetermined {
             // Request only once per active session. Never start ARKit using black
@@ -289,11 +293,26 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         trackingText = "Starter ARKit …"
     }
 
-    func stop() {
+    private var thermalRequiresPause: Bool {
+        let state = ProcessInfo.processInfo.thermalState
+        return state == .serious || state == .critical
+    }
+
+    private func pauseForThermalProtection() {
+        stopCamera(videoReason: "thermal")
+        cameraIssue = "iOS melder høj varmebelastning. Kamera og LiDAR er sat på pause. Lad telefonen køle af, og start kameraet igen."
+        trackingText = "Temperaturpause"
+        guidanceText = cameraIssue ?? "Temperaturpause"
+    }
+
+    func stop() { stopCamera(videoReason: "cameraPaused") }
+
+    private func stopCamera(videoReason: String) {
         cameraPermissionRequestID=nil
         lastPhysicalFrameAt=nil
         invalidateQuality()
-        stopVideo(reason: "cameraPaused")
+        pendingAutomaticVideoStart = false
+        stopVideo(reason: videoReason)
         session?.pause()
         surfacePreview = .empty
         lastSurfacePreviewTime = -1
@@ -431,6 +450,10 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func startVideo() {
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
         guard !videoBusy, running, !captureSuspended, let projectID = activeProject?.id else {
             videoMessage = "Lås først et objekt med kameraet aktivt."
             return
@@ -675,11 +698,13 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard Self.supportsLiDAR, running, self.session === session else { return }
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
         lastPhysicalFrameAt = Date()
-        if videoState == .recording {
-            let thermal = ProcessInfo.processInfo.thermalState
-            if thermal == .serious || thermal == .critical { stopVideo(reason: "thermal") }
-            else if !captureSuspended { videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp) }
+        if videoState == .recording && !captureSuspended {
+            videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp)
         }
         let t = frame.camera.transform.columns.3
         let position = SIMD3<Float>(t.x, t.y, t.z)
