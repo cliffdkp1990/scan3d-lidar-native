@@ -225,7 +225,7 @@ struct CaptureStudioView: View {
                             if engine.savingPhoto { ProgressView().tint(.white) }
                             else { Image(systemName:"camera.fill").font(.system(size:24)).foregroundStyle(engine.missionReady ? Studio.ink : .white.opacity(0.55)) }
                         }
-                    }.disabled(!engine.missionReady || engine.savingPhoto || engine.isStudioFixture)
+                    }.disabled(!engine.missionReady || engine.savingPhoto || engine.videoBusy || engine.processingExport || engine.isStudioFixture)
                         .accessibilityLabel(engine.retakeSlotIndex == nil ? "Tag foto nu" : "Tag foto om")
                         .accessibilityIdentifier("capture-photo")
                     if !typeSize.isAccessibilitySize { Spacer(minLength:0) }
@@ -233,11 +233,11 @@ struct CaptureStudioView: View {
                         if engine.videoState == .recording { engine.stopVideo() } else { engine.startVideo() }
                     } label: {
                         VStack(spacing:6) { Image(systemName:engine.videoState == .recording ? "stop.circle.fill" : "video").font(.system(size:24));Text(engine.videoState == .recording ? "Stop" : "Video").font(.caption).fixedSize(horizontal:false,vertical:true) }.frame(minWidth:64,minHeight:64)
-                    }.disabled(engine.videoState == .preparing || engine.videoState == .finishing || !engine.running || engine.isStudioFixture)
+                    }.disabled(engine.videoState == .preparing || engine.videoState == .finishing || engine.savingPhoto || engine.processingExport || !engine.running || engine.isStudioFixture)
                         .tint(engine.videoState == .recording ? .red : Studio.mint)
                         .accessibilityLabel(engine.videoState == .recording ? "Stop og gem video" : "Start video")
                 }
-                Text(engine.automaticPhotos ? "Foto tages automatisk, når vinkel, ro, lys og dybde passer." : "Manuelt foto · vent på godkendt vinkel og billedkontrol.")
+                Text(engine.videoBusy ? "Videotilstand: foto og ekstra billedanalyse er sat på pause." : (engine.automaticPhotos ? "Foto tages automatisk, når vinkel, ro, lys og dybde passer." : "Manuelt foto · vent på godkendt vinkel og billedkontrol."))
                     .font(.footnote).foregroundStyle(Studio.muted).multilineTextAlignment(.center)
                 Text(engine.videoMessage).font(.caption).foregroundStyle(Studio.muted).multilineTextAlignment(.center)
                 HStack {
