@@ -1,7 +1,7 @@
 import Foundation
 
 /// Sensor-derived 3D geometry. Independent of ARKit; tested with Linux Swift.
-struct CloudVertex: Equatable {
+struct CloudVertex: Equatable, Codable {
     let x: Float
     let y: Float
     let z: Float
@@ -47,6 +47,31 @@ final class PointCollector {
         } else if count < maxPoints { pointsByCell[key]=(point,1) }
     }
     func snapshot() -> [CloudVertex] { pointsByCell.values.map { $0.point } }
+}
+
+/// Versioned, project-bound copy of sensor-derived ARKit mesh. No live camera objects.
+struct MeshCheckpoint: Codable {
+    let version: Int
+    let projectID: UUID
+    let coordinateSpaceID: UUID
+    let vertices: [CloudVertex]
+    let indices: [Int]
+
+    init(projectID: UUID, coordinateSpaceID: UUID, vertices: [CloudVertex], triangles: [(Int, Int, Int)]) {
+        self.version = 1
+        self.projectID = projectID
+        self.coordinateSpaceID = coordinateSpaceID
+        self.vertices = vertices
+        self.indices = triangles.flatMap { [$0.0, $0.1, $0.2] }
+    }
+
+    func validatedTriangles(projectID: UUID, coordinateSpaceID: UUID) -> [(Int, Int, Int)]? {
+        guard version == 1, self.projectID == projectID, self.coordinateSpaceID == coordinateSpaceID,
+              !vertices.isEmpty, vertices.count <= 480_000, vertices.allSatisfy(\.finite),
+              !indices.isEmpty, indices.count <= 480_000, indices.count % 3 == 0,
+              indices.allSatisfy({ vertices.indices.contains($0) }) else { return nil }
+        return stride(from: 0, to: indices.count, by: 3).map { (indices[$0], indices[$0+1], indices[$0+2]) }
+    }
 }
 
 /// OBJ and PLY output are local and intentionally omit color / photo textures.
