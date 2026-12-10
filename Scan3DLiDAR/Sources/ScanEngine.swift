@@ -25,6 +25,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published var exportedMeshURL: URL?
     @Published var exportedTriangleCount = 0
     @Published var exportMessage = "Tag billeder fra flere vinkler for at opbygge en LiDAR-punktsky."
+    @Published private(set) var processingExport = false
     @Published var surfaceMode: SurfaceVisualizationMode = .natural
     @Published private(set) var surfacePreview: SurfacePreviewFrame = .empty
     var showWireframe: Bool { surfaceMode == .wireframe }
@@ -202,7 +203,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func start(using session: ARSession) {
-        guard !savingPhoto, !videoBusy else { return }
+        guard !savingPhoto, !videoBusy, !processingExport else { return }
         self.session=session
         if thermalRequiresPause {
             pauseForThermalProtection()
@@ -1096,27 +1097,68 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     /// Preserve existing export files even if a new ARKit session starts.
     /// The point cloud is session-relative, approximate and excludes textures.
     func exportPLY() {
-        guard !savingPhoto, let project = activeProject, cloud.count > 0 else {
+        guard !savingPhoto, !videoBusy, !processingExport else {
+            exportMessage = "Afslut den aktive optagelse eller eksport først."
+            return
+        }
+        guard let project = activeProject, cloud.count > 0 else {
             exportMessage = "Ingen LiDAR-punkter endnu. Lås et mål, og tag fotos med stabil sporing."
             return
         }
-        do {
-            let url = try projectStore.saveExport(projectID: project.id,
-                data: GeometryExport.ply(points: cloud.snapshot()), ext: "ply")
-            exportedCloudURL = url
-            exportMessage = "PLY eksporteret: \(cloud.count) virkelige LiDAR-punkter."
-            refreshLibrary()
-        } catch { exportMessage = "PLY kunne ikke gemmes: \(error.localizedDescription)" }
+        // Explicit phase boundary: stop the camera before serialization and file IO.
+        stop()
+        guard !thermalRequiresPause else {
+            exportMessage = "Telefonen er varm. Kameraet er stoppet. Gemte optagelser er bevaret; prøv eksport igen efter afkøling."
+            return
+        }
+        let points = cloud.snapshot()
+        let projectID = project.id
+        processingExport = true
+        exportMessage = "Kamera og LiDAR er stoppet. Bearbejder gemte punkter …"
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            let thermal = ProcessInfo.processInfo.thermalState
+            guard thermal != .serious && thermal != .critical else {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = "Eksport sat på pause ved varme. Gemte optagelser er bevaret."
+                }
+                return
+            }
+            do {
+                let data = GeometryExport.ply(points: points)
+                let thermalBeforeSave = ProcessInfo.processInfo.thermalState
+                guard thermalBeforeSave != .serious && thermalBeforeSave != .critical else {
+                    DispatchQueue.main.async {
+                        self.processingExport = false
+                        self.exportMessage = "Eksport sat på pause ved varme. Gemte optagelser er bevaret."
+                    }
+                    return
+                }
+                let url = try self.projectStore.saveExport(projectID: projectID, data: data, ext: "ply")
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportedCloudURL = url
+                    self.exportMessage = "PLY eksporteret uden aktivt kamera: \(points.count) målte LiDAR-punkter."
+                    self.refreshLibrary()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.processingExport = false
+                    self.exportMessage = "PLY kunne ikke gemmes: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     /// ARKit mesh can include nearby surfaces, even when clipped around a selected target.
     /// Export can contain holes and is not automatically 3D-printable.
     func exportOBJ() {
-        guard !savingPhoto, let project = activeProject, let p = targetPoint else {
+        guard !processingExport, !videoBusy, !savingPhoto, let project = activeProject, let p = targetPoint else {
             exportMessage = "Lås først et mål med LiDAR, før du eksporterer rummets mesh."
             return
         }
-        guard hasMeshSupport, let frame = session?.currentFrame else {
+        guard running, hasMeshSupport, let frame = session?.currentFrame else {
             exportMessage = "Ingen ARKit-mesh til rådighed. Bevæg telefonen rundt om objektet."
             return
         }
