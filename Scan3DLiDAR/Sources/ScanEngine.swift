@@ -454,6 +454,10 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             pauseForThermalProtection()
             return
         }
+        guard !savingPhoto else {
+            videoMessage = "Vent til fotoet er gemt, før du starter video."
+            return
+        }
         guard !videoBusy, running, !captureSuspended, let projectID = activeProject?.id else {
             videoMessage = "Lås først et objekt med kameraet aktivt."
             return
@@ -467,6 +471,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         default: orientation = .portrait
         }
         videoState = .preparing
+        missionReady = false
+        stableSince = nil
         pendingVideoStop = nil
         videoMessage = "Klargør video …"
         fileQueue.async { [weak self] in
@@ -648,7 +654,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func updateImageQuality(_ frame: ARFrame) {
-        guard !qualityBusy, !captureSuspended, frame.timestamp-lastQualityTime >= 0.25 else { return }
+        guard !qualityBusy, !savingPhoto, !captureSuspended, frame.timestamp-lastQualityTime >= 0.25 else { return }
         qualityBusy=true; lastQualityTime=frame.timestamp
         let buffer=frame.capturedImage, timestamp=frame.timestamp, generation=qualityGeneration
         qualityQueue.async { [weak self] in
@@ -703,8 +709,18 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         lastPhysicalFrameAt = Date()
-        if videoState == .recording && !captureSuspended {
-            videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp)
+        // Video is an exclusive capture mode: no photo, depth sampling for photos,
+        // mission evaluation or optional image analysis while the encoder is active.
+        if videoBusy {
+            if videoState == .recording && !captureSuspended {
+                videoRecorder?.append(frame.capturedImage, timestamp: frame.timestamp)
+            }
+            if missionReady { missionReady = false }
+            stableSince = nil
+            previousCamera = nil
+            previousTimestamp = nil
+            if !surfacePreview.isEmpty { surfacePreview = .empty }
+            return
         }
         let t = frame.camera.transform.columns.3
         let position = SIMD3<Float>(t.x, t.y, t.z)
@@ -810,7 +826,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
         // Throttle Vision inference to ~1 frame/s to avoid saturating iPhone CPU/GPU.
         let timestamp = frame.timestamp
-        if analyzeSubject && timestamp - lastVisionTime > 1.0 && !visionBusy {
+        if analyzeSubject && !savingPhoto && !captureSuspended && !missionTargetLocked && timestamp - lastVisionTime > 1.0 && !visionBusy {
             lastVisionTime = timestamp
             visionBusy = true
             let image = frame.capturedImage
@@ -880,7 +896,11 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
 
     /// One asynchronous request, one exact ARFrame, one project/slot token.
     func captureCurrentFrame() {
-        guard !savingPhoto, !captureSuspended, running, missionReady, let project=activeProject,
+        if thermalRequiresPause {
+            pauseForThermalProtection()
+            return
+        }
+        guard !videoBusy, !savingPhoto, !captureSuspended, running, missionReady, let project=activeProject,
               let slot=currentSlotIndex, let frame=session?.currentFrame,
               let token=photoLifecycle.begin(projectID:project.id,slot:slot,generation:qualityGeneration) else { return }
         savingPhoto=true
