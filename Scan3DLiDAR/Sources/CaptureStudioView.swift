@@ -264,6 +264,7 @@ struct CaptureStudioView: View {
                 indicator("BILLEDE",value:engine.focusAdjusting ? "Fokuserer" : engine.photoCondition.title,icon:"camera.aperture",good:engine.photoCondition == .ready && !engine.focusAdjusting)
                 indicator("LIDAR",value:engine.depthSupport,icon:"cube.transparent",good:engine.depthReliable)
                 indicator("SPORING",value:engine.trackingNormal ? "Stabil" : "Afventer",icon:"viewfinder",good:engine.trackingNormal)
+                indicator("ENERGI",value:engine.running ? engine.energyStatus : "Kamera stoppet",icon:"bolt",good:engine.running && engine.energyStatus == "Normal belastning")
             }
             Button(action:onDiagnostics) {
                 Label("Test min LiDAR",systemImage:"stethoscope")
