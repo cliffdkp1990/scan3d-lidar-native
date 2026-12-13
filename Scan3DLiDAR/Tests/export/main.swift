@@ -49,6 +49,7 @@ let second = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,collinear],triangl
 check(second.triangleCount == 2,"adjacent distinct faces retained")
 // Edge counts use only exported faces, ignoring duplicates and rejected geometry.
 check(clean.edgeAudit == .init(boundary:3,nonManifold:0,windingConflict:0),"single exported triangle has three boundary edges")
+check(clean.edgeAudit.summaryDA.contains("Åbne kanter: 3") && clean.edgeAudit.summaryDA.contains("kanter med over to flader: 0"),"Danish edge diagnostic for incomplete mesh")
 check(empty.edgeAudit == .init(boundary:0,nonManifold:0,windingConflict:0),"empty geometry has no edges, not a solid")
 check(second.edgeAudit == .init(boundary:4,nonManifold:0,windingConflict:0),"opposite winding on shared edge")
 let reversed = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,collinear],triangles:[(0,1,2),(1,2,3)])
@@ -56,6 +57,7 @@ check(reversed.edgeAudit == .init(boundary:4,nonManifold:0,windingConflict:1),"s
 let vz = CloudVertex(x:0,y:0,z:1)
 let tetra = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,vz],triangles:[(0,2,1),(0,1,3),(0,3,2),(1,2,3)])
 check(tetra.edgeAudit == .init(boundary:0,nonManifold:0,windingConflict:0),"closed consistently oriented tetrahedron edges")
+check(tetra.edgeAudit.summaryDA.contains("Åbne kanter: 0") && tetra.edgeAudit.summaryDA.contains("retningskonflikter: 0"),"Danish zero-edge diagnostic does not claim printability")
 let crowded = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,vz,CloudVertex(x:0,y:-1,z:0)],triangles:[(0,1,2),(1,0,3),(0,1,4)])
 check(crowded.edgeAudit == .init(boundary:6,nonManifold:1,windingConflict:0),"three incident faces non-manifold")
 let seam = GeometryExport.validatedOBJ(vertices:[zero,vx,vy,zero,vx,vz],triangles:[(0,1,2),(4,3,5)])
