@@ -40,8 +40,19 @@ struct LumaQuality: Equatable {
         guard width >= 3, width <= 512, samples.count >= width * 3, samples.count % width == 0,
               samples.count <= 200_000 else { return nil }
         let n = Double(samples.count)
-        let mean = samples.reduce(0.0) { $0 + Double($1) } / n
-        let variance = samples.reduce(0.0) { $0 + pow(Double($1)-mean,2) } / n
+        // Integer sums are exact within the 200,000-sample budget.
+        // One traversal replaces two reductions and two filtered arrays.
+        var sum: Int64 = 0, squared: Int64 = 0
+        var dark = 0, bright = 0
+        for sample in samples {
+            let v = Int64(sample)
+            sum += v
+            squared += v * v
+            if sample < 12 { dark += 1 }
+            if sample > 245 { bright += 1 }
+        }
+        let mean = Double(sum) / n
+        let variance = max(0, Double(squared) / n - mean * mean)
         let height = samples.count / width
         var edges = 0.0
         for y in 1..<(height-1) {
@@ -51,8 +62,8 @@ struct LumaQuality: Equatable {
             }
         }
         return LumaQuality(mean:mean, deviation:sqrt(variance), edgeEnergy:edges/Double((width-2)*(height-2)),
-            darkFraction:Double(samples.filter { $0 < 12 }.count)/n,
-            brightFraction:Double(samples.filter { $0 > 245 }.count)/n)
+            darkFraction:Double(dark)/n,
+            brightFraction:Double(bright)/n)
     }
 }
 

@@ -9,7 +9,7 @@ enum LumaBufferSampler {
         let fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         guard fullRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
               CVPixelBufferGetPlaneCount(buffer) >= 1 else { return nil }
-        CVPixelBufferLockBaseAddress(buffer,.readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
         let width=CVPixelBufferGetWidthOfPlane(buffer,0), height=CVPixelBufferGetHeightOfPlane(buffer,0)
         let stride=CVPixelBufferGetBytesPerRowOfPlane(buffer,0)
