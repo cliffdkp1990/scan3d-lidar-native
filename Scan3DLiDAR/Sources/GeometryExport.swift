@@ -71,6 +71,11 @@ enum GeometryExport {
         let boundary: Int
         let nonManifold: Int
         let windingConflict: Int
+
+        /// Index-based diagnostic, not proof of watertightness or printability.
+        var summaryDA: String {
+            "Åbne kanter: \(boundary) · kanter med over to flader: \(nonManifold) · retningskonflikter: \(windingConflict)."
+        }
     }
 
     struct OBJResult {
