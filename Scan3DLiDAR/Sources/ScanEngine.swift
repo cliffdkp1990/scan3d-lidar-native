@@ -34,7 +34,9 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var liveResolution = "—"
     @Published private(set) var highResolutionSupported = false
     @Published var preferHighResolution = true
-    @Published var analyzeSubject = false
+    @Published var analyzeSubject = false {
+        didSet { if analyzeSubject != oldValue { invalidateSubjectHint() } }
+    }
     @Published private(set) var photoSourceDescription = "Kamera ikke startet"
     @Published private(set) var targetScreenPoint: CGPoint?
     @Published private(set) var targetOutsideView = false
@@ -50,6 +52,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var qualityTimestamp: TimeInterval?
     // An actual ARSession delegate callback, not an old cached session frame.
     private var lastPhysicalFrameAt: Date?
+    private var frameWatchdog = CameraFrameWatchdog()
     private var lastQualityTime: TimeInterval = -1
     private var qualityBusy = false
     private var qualityGeneration = UUID()
@@ -153,6 +156,21 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     private let visionQueue = DispatchQueue(label: "dk.scan3d.vision", qos: .userInitiated)
     private var lastVisionTime: TimeInterval = 0
     private var visionBusy = false
+    private var visionGeneration = UUID()
+
+    private func invalidateSubjectHint() {
+        visionGeneration = UUID()
+        detectedRect = nil
+        subjectText = "Intet objekt foreslået"
+        orientationText = "–"
+        lastVisionTime = -1
+    }
+
+    private func acceptsSubjectHint(_ generation: UUID, orientation: CGImagePropertyOrientation, sampledAt: TimeInterval) -> Bool {
+        generation == visionGeneration && running && analyzeSubject && !captureSuspended &&
+            orientation == CameraImageQuality.orientation(interfaceOrientation) &&
+            ForegroundHint.isFresh(sampledAt: sampledAt, now: ProcessInfo.processInfo.systemUptime)
+    }
     private let ciContext = CIContext()
     private var latestDistance: Float?
     private var latestPosition: SIMD3<Float>?
@@ -284,12 +302,26 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             config.sceneReconstruction = .meshWithClassification
         }
+        lastPhysicalFrameAt = nil
+        frameWatchdog.start(at: ProcessInfo.processInfo.systemUptime)
         session.run(config, options: previousTimestamp == nil ? [.resetTracking, .removeExistingAnchors] : [])
         running = true
         trackingText = "Starter ARKit …"
     }
 
+    /// Called on the main thread while the capture UI is active.
+    /// Pause once and offer deliberate recovery; never loop restarts or reuse world coordinates.
+    func checkCameraFrameHealth() {
+        guard !isStudioFixture, frameWatchdog.stalled(at: ProcessInfo.processInfo.systemUptime,
+            active: running, suspended: captureSuspended, busy: savingPhoto || videoState == .preparing || videoState == .finishing) else { return }
+        stop()
+        cameraIssue = "Kameraet sender ikke nye billeder. Gemte optagelser er bevaret. Tryk Start kamera, og lås genstanden igen."
+        trackingText = "Ingen nye kamerabilleder"
+        guidanceText = cameraIssue ?? trackingText
+    }
+
     func stop() {
+        frameWatchdog.stop()
         cameraPermissionRequestID=nil
         lastPhysicalFrameAt=nil
         invalidateQuality()
@@ -307,7 +339,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func suspendCapture(_ suspended: Bool) {
-        if suspended { stopVideo(reason: "captureSuspended") }
+        if suspended { stopVideo(reason: "captureSuspended"); invalidateSubjectHint() }
         captureSuspended = suspended
         missionReady = false
         stableSince = nil
@@ -401,6 +433,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         automaticCapture.reset()
+        invalidateSubjectHint()
         targetPoint = ScanPoint(x:Double(world.x),y:Double(world.y),z:Double(world.z))
         cloud.clear()
         depthPointsBySlot.removeAll()
@@ -554,6 +587,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        guard self.session === session, running else { return }
+        frameWatchdog.stop()
         lastPhysicalFrameAt=nil
         invalidateQuality()
         stopVideo(reason: "sessionError")
@@ -568,6 +603,8 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        guard self.session === session, running else { return }
+        frameWatchdog.stop()
         lastPhysicalFrameAt=nil
         invalidateQuality()
         stopVideo(reason: "sessionInterrupted")
@@ -581,11 +618,13 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
+        guard self.session === session, !running, cameraIssue != nil else { return }
         trackingText = "Tryk Fortsæt og lås objektet igen. Tidligere optagelser ligger i Mine scanninger."
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        DispatchQueue.main.async { self.trackingText = self.name(for: camera.trackingState) }
+        guard self.session === session, running else { return }
+        trackingText = name(for: camera.trackingState)
     }
 
     private func name(for tracking: ARCamera.TrackingState) -> String {
@@ -610,6 +649,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func invalidateQuality() {
+        invalidateSubjectHint()
         qualityGeneration=UUID()
         qualityTimestamp=nil
         lastQualityTime = -1
@@ -676,6 +716,7 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard Self.supportsLiDAR, running, self.session === session else { return }
         lastPhysicalFrameAt = Date()
+        frameWatchdog.received(at: ProcessInfo.processInfo.systemUptime)
         if videoState == .recording {
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical { stopVideo(reason: "thermal") }
@@ -785,19 +826,21 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         }
         // Throttle Vision inference to ~1 frame/s to avoid saturating iPhone CPU/GPU.
         let timestamp = frame.timestamp
-        if analyzeSubject && timestamp - lastVisionTime > 1.0 && !visionBusy {
+        if analyzeSubject && !captureSuspended && timestamp - lastVisionTime > 1.0 && !visionBusy {
             lastVisionTime = timestamp
             visionBusy = true
             let image = frame.capturedImage
             let orientation=CameraImageQuality.orientation(interfaceOrientation)
+            let generation = visionGeneration
+            let sampledAt = ProcessInfo.processInfo.systemUptime
             visionQueue.async { [weak self] in
-                self?.analyze(image: image, orientation:orientation)
+                self?.analyze(image: image, orientation:orientation, generation:generation, sampledAt:sampledAt)
                 DispatchQueue.main.async { self?.visionBusy = false }
             }
         }
     }
 
-    private func analyze(image: CVPixelBuffer, orientation:CGImagePropertyOrientation) {
+    private func analyze(image: CVPixelBuffer, orientation:CGImagePropertyOrientation, generation:UUID, sampledAt:TimeInterval) {
         let handler = VNImageRequestHandler(cvPixelBuffer: image, orientation: orientation, options: [:])
         let foreground = VNGenerateForegroundInstanceMaskRequest()
         let labels = VNClassifyImageRequest()
@@ -808,23 +851,26 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
             let possible = labels.results?.first
             let caption: String
             if let possible = possible, possible.confidence >= 0.35 {
-                caption = "Muligt motiv: \(possible.identifier) (\(Int(possible.confidence*100)) %)"
+                caption = "Muligt billedmotiv: \(possible.identifier) (\(Int(possible.confidence*100)) %)"
             } else {
                 caption = rect == nil ? "Intet tydeligt forgrundsobjekt" : "Forgrundsobjekt fundet – ukendt type"
             }
-            let orientation: String
-            if let r = rect, r.height > r.width*1.3 { orientation = "Lodret (forslag)" }
-            else if let r = rect, r.width > r.height*1.3 { orientation = "Vandret (forslag)" }
-            else { orientation = "Valgfri" }
+            let orientationHint: String
+            if let r = rect, r.height > r.width*1.3 { orientationHint = "Lodret (forslag)" }
+            else if let r = rect, r.width > r.height*1.3 { orientationHint = "Vandret (forslag)" }
+            else { orientationHint = "Valgfri" }
             DispatchQueue.main.async {
+                guard self.acceptsSubjectHint(generation, orientation:orientation, sampledAt:sampledAt) else { return }
                 self.detectedRect = rect
                 self.subjectText = caption
-                self.orientationText = orientation
+                self.orientationText = orientationHint
             }
         } catch {
             DispatchQueue.main.async {
+                guard self.acceptsSubjectHint(generation, orientation:orientation, sampledAt:sampledAt) else { return }
                 self.subjectText = "Vision kunne ikke analysere billedet. Ret kameraet manuelt."
                 self.detectedRect = nil
+                self.orientationText = "–"
             }
         }
     }
@@ -835,22 +881,17 @@ final class ScanEngine: NSObject, ObservableObject, ARSessionDelegate {
         guard let obs = observation, !obs.allInstances.isEmpty else { return nil }
         let mask = obs.instanceMask
         guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8 else { return nil }
-        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        guard CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(mask) else { return nil }
+        guard !CVPixelBufferIsPlanar(mask), let base = CVPixelBufferGetBaseAddress(mask) else { return nil }
         let w = CVPixelBufferGetWidth(mask), h = CVPixelBufferGetHeight(mask)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(mask)
+        guard w > 0, h > 0, w <= 1024, h <= 1024, bytesPerRow >= w else { return nil }
         let pixels = base.assumingMemoryBound(to: UInt8.self)
-        var minX = w, minY = h, maxX = -1, maxY = -1
-        for y in Swift.stride(from: 0, to: h, by: 2) {
-            for x in Swift.stride(from: 0, to: w, by: 2) where pixels[y*bytesPerRow+x] != 0 {
-                minX = min(minX,x); maxX = max(maxX,x)
-                minY = min(minY,y); maxY = max(maxY,y)
-            }
-        }
-        guard maxX > minX && maxY > minY else { return nil }
-        return CGRect(x: CGFloat(minX)/CGFloat(w), y: CGFloat(minY)/CGFloat(h),
-                      width: CGFloat(maxX-minX)/CGFloat(w), height: CGFloat(maxY-minY)/CGFloat(h))
+        guard let bounds = ForegroundHint.centeredBounds(width:w, height:h, labelAt: { x,y in pixels[y*bytesPerRow+x] }),
+              obs.allInstances.contains(Int(bounds.label)) else { return nil }
+        return CGRect(x: CGFloat(bounds.minX)/CGFloat(w), y: CGFloat(bounds.minY)/CGFloat(h),
+                      width: CGFloat(bounds.maxX-bounds.minX+1)/CGFloat(w), height: CGFloat(bounds.maxY-bounds.minY+1)/CGFloat(h))
     }
 
     /// One asynchronous request, one exact ARFrame, one project/slot token.
