@@ -27,6 +27,7 @@ private struct PreparedGeometry {
     let positions: [SIMD3<Float>]
     let indices: [UInt32]
     let displayedPoints: Int
+    let audit: GeometryPreview.MeshAudit?
     let url: URL
 }
 
@@ -102,7 +103,7 @@ struct StoredGeometryViewer: View {
                         .tint(lightBackground ? .teal:.gray)
                     }.buttonStyle(.bordered)
                     .onChange(of:lightBackground) { _,value in geometryTrace("toggle light=\(value)") }
-                    Text(prepared.geometry.isPointCloud ? "Målte LiDAR-punkter" : "Målt LiDAR-mesh")
+                    Text(prepared.geometry.isPointCloud ? "Målte LiDAR-punkter" : "ARKit-mesh (beregnede flader)")
                         .font(.title2.bold())
                     if prepared.geometry.isPointCloud {
                         Text("\(prepared.geometry.vertices.count) gemte punkter · \(prepared.displayedPoints) vist. Punkterne vises som små markører, ikke en sammenhængende overflade. Originalfilen ændres ikke.")
@@ -111,6 +112,17 @@ struct StoredGeometryViewer: View {
                     } else {
                         Text("\(prepared.geometry.triangles.count / 3) trekanter · \(prepared.geometry.vertices.count) anvendte hjørner")
                             .font(.subheadline)
+                    }
+                    if let audit = prepared.audit {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("SmartMesh · Geometrikontrol", systemImage: "checklist").font(.headline)
+                            Text("\(audit.components) indeksforbundne komponenter")
+                            Text("\(audit.boundaryEdges) åbne kanter · \(audit.nonManifoldEdges) kanter med over 2 flader")
+                            Text("Separate ARKit-ankre kan give flere komponenter. Ingen automatisk fjernelse, sammensvejsning eller garanti for printbarhed.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        .padding().frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
                     }
                     let size = prepared.geometry.sizeMeters
                     Text(String(format: "Udstrækning i AR-koordinater: %.1f × %.1f × %.1f cm", size.x * 100, size.y * 100, size.z * 100))
@@ -143,7 +155,7 @@ struct StoredGeometryViewer: View {
                 let geometry = try GeometryPreview.parse(data, extension: url.pathExtension)
                 let mesh = try geometry.displayGeometry()
                 return PreparedGeometry(geometry: geometry, positions: mesh.positions, indices: mesh.indices,
-                    displayedPoints: mesh.displayedPoints, url: url)
+                    displayedPoints: mesh.displayedPoints, audit: try geometry.meshAudit(), url: url)
             }
             do {
                 let result = try await withTaskCancellationHandler(operation: { try await loading.value },
