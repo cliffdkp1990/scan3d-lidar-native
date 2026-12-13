@@ -5,6 +5,12 @@ import UIKit
 struct ScanLibraryView: View {
     @ObservedObject var engine: ScanEngine
     @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var filter: LibraryProjectFilter = .all
+
+    private var visibleProjects: [ScanProject] {
+        engine.projects.filter { filter.includes($0, search: search) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -13,11 +19,27 @@ struct ScanLibraryView: View {
                     if !engine.libraryMessage.isEmpty {
                         Text(engine.libraryMessage).foregroundStyle(.orange)
                     }
+                    if !engine.projects.isEmpty {
+                        Picker("Vis projekter", selection: $filter) {
+                            ForEach(LibraryProjectFilter.allCases) { option in
+                                Text(option.rawValue).tag(option)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("\(visibleProjects.count) af \(engine.projects.count) projekter")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if visibleProjects.isEmpty {
+                            ContentUnavailableView("Ingen match", systemImage: "magnifyingglass",
+                                description: Text("Prøv et andet navn eller vælg Alle. Dine projekter er ikke ændret."))
+                            Button("Nulstil søgning og filter") { search = ""; filter = .all }
+                        }
+                    }
                     if engine.projects.isEmpty {
                         ContentUnavailableView("Dine scanninger", systemImage: "photo.stack",
                             description: Text("Lås et objekt på kameraskærmen. Godkendte fotos og 3D-punkter gemmes automatisk her."))
                     }
-                    ForEach(engine.projects) { project in
+                    ForEach(visibleProjects) { project in
                         NavigationLink {
                             ScanProjectView(project: project, engine: engine)
                         } label: {
@@ -48,6 +70,7 @@ struct ScanLibraryView: View {
                 }.padding()
             }
             .navigationTitle("Mine scanninger")
+            .searchable(text: $search, prompt: "Søg efter projektnavn")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Luk") { dismiss() } } }
             .refreshable { engine.refreshLibrary() }
         }.preferredColorScheme(.dark)

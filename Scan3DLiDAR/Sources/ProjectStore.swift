@@ -75,6 +75,28 @@ struct ScanProject: Codable, Identifiable {
     }
 }
 
+/// Read-only filters: never modify, delete or reclassify saved project data.
+enum LibraryProjectFilter: String, CaseIterable, Identifiable {
+    case all = "Alle"
+    case exported = "Med eksport"
+    case incompletePhotos = "Færre end 36 fotos"
+    case pendingVideo = "Uafsluttet video"
+
+    var id: String { rawValue }
+
+    func includes(_ project: ScanProject, search: String) -> Bool {
+        let terms = search.split(whereSeparator: { $0.isWhitespace })
+        guard terms.allSatisfy({ project.title.range(of: String($0),
+            options: [.caseInsensitive, .diacriticInsensitive]) != nil }) else { return false }
+        switch self {
+        case .all: return true
+        case .exported: return !project.exports.isEmpty
+        case .incompletePhotos: return project.currentCaptures.count < 36
+        case .pendingVideo: return !project.unfinishedVideos.isEmpty
+        }
+    }
+}
+
 struct ProjectLibrary {
     let projects: [ScanProject]
     let unreadableCount: Int
